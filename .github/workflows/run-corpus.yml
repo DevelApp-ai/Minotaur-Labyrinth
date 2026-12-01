@@ -34,3 +34,5 @@ jobs:
           dotnet-version: "8.0.x"
       - run: dotnet build minotaur/src/Minotaur.Cli/Minotaur.Cli.csproj --configuration Release
       - run: dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests
+
+# Signal re-triggered after Minotaur #279/#280/#281 merged (tracker #9).
