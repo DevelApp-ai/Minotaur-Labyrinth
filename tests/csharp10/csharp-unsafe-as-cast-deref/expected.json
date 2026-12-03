@@ -3,7 +3,10 @@
   "findings": [
     {
       "file": "vulnerable.cs",
-      "line": 6
+      "line": 6,
+      "severity": "ERROR"
     }
-  ]
+  ],
+  "cwe": "CWE-476",
+  "source": "Ported from DevelApp-ai/Minotaur rules/csharp10 null-and-as-cast-deref.yaml (PR #251, epic #246 L2); CWE-476 deref of maybe-null as-cast result"
 }
