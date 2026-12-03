@@ -121,8 +121,8 @@ public static class ScanHost
     /// safe derefs).</item>
     /// <item><c>a[i]</c> ⇒ <c>IndexAccess</c> with <c>Receiver</c> = the array
     /// expression node and the index expressions as arguments.</item>
-    /// <item><c>x / y</c>, <c>x % y</c>, <c>x as T</c>, <c>x ?? y</c> ⇒
-    /// <c>FunctionCall</c> Name=<c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/
+    /// <item><c>x + y</c>, <c>x / y</c>, <c>x % y</c>, <c>x as T</c>, <c>x ?? y</c> ⇒
+    /// <c>FunctionCall</c> Name=<c>op:plus</c>/<c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/
     /// <c>op:coalesce</c> with the two operands as arguments, folded
     /// left-associatively.</item>
     /// </list>
@@ -310,15 +310,20 @@ public static class ScanHost
 
     /// <summary>
     /// Recognizes the v2 binary operators at token position <paramref name="i"/>
-    /// (value-based, so every target grammar lexes the same): <c>/</c>,
-    /// <c>%</c>, <c>as</c>, and <c>??</c> (as one token or as two <c>?</c>).
+    /// (value-based, so every target grammar lexes the same): <c>+</c>,
+    /// <c>/</c>, <c>%</c>, <c>as</c>, and <c>??</c> (as one token or as two <c>?</c>).
     /// </summary>
     private static bool BinaryOperatorAt(List<StepToken> tokens, int i, out string opName, out int width)
     {
         opName = string.Empty;
         width = 0;
         var value = tokens[i].Value;
-        if (value == "/")
+        if (value == "+")
+        {
+            opName = "op:plus";
+            width = 1;
+        }
+        else if (value == "/")
         {
             opName = "op:divide";
             width = 1;
@@ -354,8 +359,10 @@ public static class ScanHost
     /// <summary>
     /// Folds v2 binary operators onto a materialized primary: for each
     /// operator token, parses the right-hand operand and wraps the pair in an
-    /// op: node (<c>op:divide</c>, <c>op:modulo</c>, <c>op:as</c>,
-    /// <c>op:coalesce</c>), left-associatively.
+    /// op: node (<c>op:plus</c>, <c>op:divide</c>, <c>op:modulo</c>,
+    /// <c>op:as</c>, <c>op:coalesce</c>), left-associatively. Called for every
+    /// materialized primary, including literals, so <c>"pre" + $DATA</c>
+    /// folds too.
     /// </summary>
     private static ILabyrinthMatchNode WithBinaryOperatorTail(
         ILabyrinthMatchNode lhs, List<StepToken> tokens, ref int i, string source, string filePath,
@@ -371,7 +378,7 @@ public static class ScanHost
             // right-leaning tree the pattern compiler does not match.
             var operandStops = new HashSet<string>(stops, StringComparer.Ordinal)
             {
-                ";", ",", ")", "]", "/", "%", "as", "?", "??"
+                ";", ",", ")", "]", "+", "/", "%", "as", "?", "??"
             };
             var rhsList = ParseExpr(tokens, ref i, source, filePath, intern, all, operandStops);
             var rhs = rhsList.Count switch
@@ -445,8 +452,8 @@ public static class ScanHost
             {
                 var literal = new SourceMatchNode(token.Type, token.Value, Array.Empty<ILabyrinthMatchNode>(), filePath, token.StartPosition, source);
                 all.Add(literal);
-                result.Add(literal);
                 i++;
+                result.Add(WithBinaryOperatorTail(literal, tokens, ref i, source, filePath, intern, all, stops, token.StartPosition));
                 continue;
             }
 

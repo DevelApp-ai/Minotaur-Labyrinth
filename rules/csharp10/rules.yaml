@@ -69,4 +69,10 @@ rules:
     severity: ERROR
     message: "BinaryFormatter deserialization of untrusted data can lead to remote code execution; use a safe serializer."
     type: search
-    pattern: "new BinaryFormatter().Deserialize($STREAM)"
+    # Sink matches the Deserialize call itself: a chained-call receiver
+    # (new BinaryFormatter().Deserialize(...)) materializes the callee as a
+    # bare call, so the precise chained form needs the pattern-v3
+    # receiver-chain work (Minotaur #278/#280). Generic
+    # JsonSerializer.Deserialize<T>(...) lexes flat (no FunctionCall node), so
+    # safe serializers do not match.
+    pattern: "Deserialize($STREAM)"
