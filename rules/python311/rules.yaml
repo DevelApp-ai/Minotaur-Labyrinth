@@ -32,8 +32,8 @@ rules:
       - pattern: "request.form[$DATA]"
       - pattern: "request.data"
     sinks:
-      - pattern: "subprocess.run($CMD, shell=True)"
-      - pattern: "subprocess.call($CMD, shell=True)"
+      - pattern: "subprocess.run($CMD, ...)"
+      - pattern: "subprocess.call($CMD, ...)"
       - pattern: "os.system($CMD)"
     propagators:
       - pattern: "$CMD = $DATA"
