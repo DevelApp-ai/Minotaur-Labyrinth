@@ -106,10 +106,17 @@ public sealed class LabyrinthCompiledMatchers
 /// <item>Member call with receiver binding: <c>$X.DoWork()</c> ⇒ <c>FunctionCall</c> with Name = <c>DoWork</c>,
 /// binding <c>$X</c> to <c>node.Receiver</c> (plain <c>.</c> requires a non-null-conditional access;
 /// <c>$X?.DoWork()</c> matches only null-conditional accesses).</item>
+/// <item>Member-chain receivers (v3, Minotaur #280): <c>Request.Query[$DATA]</c> and
+/// <c>Cache.Default.Get($V)</c> — ScanHost interns a dotted receiver chain as ONE
+/// identifier node named <c>Request.Query</c>, so chain patterns match the receiver by
+/// its full dotted name. Metavariables inside a chain cannot bind (there is no separate
+/// node for the prefix) and fail fast with a targeted error.</item>
 /// <item>Index access: <c>$ARR[$I]</c> ⇒ <c>IndexAccess</c> node, binding <c>$ARR</c> to <c>node.Receiver</c>
-/// (the indexed expression) and matching the index expressions positionally.</item>
-/// <item>Binary operator: <c>$A / $Z</c>, <c>$A % $Z</c>, <c>$A as $B</c>, <c>$A ?? $B</c> ⇒ a
-/// <c>FunctionCall</c> named <c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/<c>op:coalesce</c> with the two
+/// (the indexed expression) and matching the index expressions positionally;
+/// <c>Request.Query[$DATA]</c> matches an index whose receiver is the interned
+/// <c>Request.Query</c> identifier node.</item>
+/// <item>Binary operator: <c>$A + $Z</c>, <c>$A / $Z</c>, <c>$A % $Z</c>, <c>$A as $B</c>, <c>$A ?? $B</c> ⇒ a
+/// <c>FunctionCall</c> named <c>op:plus</c>/<c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/<c>op:coalesce</c> with the two
 /// operands as arguments (left-associative: <c>$A / $B / $C</c> matches <c>(($A / $B) / $C)</c>).</item>
 /// <item>Assignment (any of the above, a bare call or a bare metavariable/identifier on the right):
 /// <c>$TARGET = FormatString($SRC)</c>, <c>$TARGET = $DATA</c>, <c>$T = $A as $B</c> ⇒ matches
@@ -138,14 +145,17 @@ public sealed class LabyrinthExpressionCompiler
     private const string FunctionCallNodeType = "FunctionCall";
     private const string AssignmentNodeType = "Assignment";
     private const string IndexAccessNodeType = "IndexAccess";
+    private const string ExpressionNodeType = "Expression";
 
     /// <summary>
-    /// Binary operators materialized as op: FunctionCall nodes (pattern v2, issue #247):
+    /// Binary operators materialized as op: FunctionCall nodes (pattern v2, issue #247,
+    /// extended with <c>+</c> for string-concat taint propagators, issue #279):
     /// pattern token value → materialized callee name.
     /// </summary>
     private static readonly IReadOnlyDictionary<string, string> OperatorNames =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            ["+"] = "op:plus",
             ["/"] = "op:divide",
             ["%"] = "op:modulo",
             ["as"] = "op:as",
@@ -167,6 +177,10 @@ public sealed class LabyrinthExpressionCompiler
         typeof(LabyrinthMatchContext).GetMethod(nameof(LabyrinthMatchContext.TryBind),
             new[] { typeof(string), typeof(ILabyrinthMatchNode) })
         ?? throw new InvalidOperationException("TryBind is missing.");
+
+    private static readonly System.Reflection.MethodInfo EndsWithMethod =
+        typeof(string).GetMethod(nameof(string.EndsWith), new[] { typeof(string), typeof(StringComparison) })
+        ?? throw new InvalidOperationException("EndsWith is missing.");
 
     // Count lives on IReadOnlyCollection<T> and the indexer on IReadOnlyList<T>;
     // Expression.Property(name) does not search interface inheritance, so the
@@ -391,16 +405,17 @@ public sealed class LabyrinthExpressionCompiler
         var equalsIndex = FindTopLevelEquals(nodes);
         if (equalsIndex > 0 && equalsIndex < nodes.Count - 1)
         {
-            if (equalsIndex > 1)
+            var lhsNodes = nodes.Take(equalsIndex).ToList();
+            if (!IsAssignmentLhsChain(lhsNodes))
             {
                 throw new LabyrinthRuleException(
-                    $"Pattern '{pattern.Pattern}' has an unsupported assignment shape: " +
-                    "only '<metavariable-or-identifier> = <rhs>' is supported.");
+                    $"Pattern '{pattern.Pattern}' has an unsupported assignment shape: only " +
+                    "'<metavariable-or-identifier> = <rhs>' or a dotted member chain " +
+                    "'$X.Member = <rhs>' is supported.");
             }
 
-            var lhs = nodes[0];
             var rhs = new LabyrinthPatternAst(pattern.Pattern, nodes.Skip(equalsIndex + 1).ToArray());
-            return BuildAssignmentBody(lhs, rhs, node, ctx);
+            return BuildAssignmentBody(lhsNodes, rhs, node, ctx);
         }
 
         if (nodes.Count == 0)
@@ -408,14 +423,16 @@ public sealed class LabyrinthExpressionCompiler
             throw new LabyrinthRuleException($"Pattern '{pattern.Pattern}' is empty.");
         }
 
-        // Receiver-member call (v2): "$X.Method(...)", "list.Find($V)", "$X?.Method(...)".
-        if (TrySplitReceiverCall(nodes, out var callShape))
+        // Receiver-member call (v2): "$X.Method(...)", "list.Find($V)", "$X?.Method(...)";
+        // member-chain receivers (v3): "Cache.Default.Get(...)".
+        if (TrySplitReceiverCall(pattern.Pattern, nodes, out var callShape))
         {
             return BuildReceiverCallBody(callShape, node, ctx);
         }
 
-        // Index access (v2): "$ARR[$I]".
-        if (TrySplitIndexAccess(nodes, out var indexShape))
+        // Index access (v2): "$ARR[$I]"; member-chain receivers (v3):
+        // "Request.Query[$DATA]".
+        if (TrySplitIndexAccess(pattern.Pattern, nodes, out var indexShape))
         {
             return BuildIndexAccessBody(indexShape, node, ctx);
         }
@@ -442,8 +459,10 @@ public sealed class LabyrinthExpressionCompiler
         throw new LabyrinthRuleException(
             $"Pattern '{pattern.Pattern}' has an unsupported shape for expression compilation. " +
             "Supported: call, member call with receiver ('$X.Method(...)'), index access ('$ARR[$I]'), " +
-            "binary operators ('$A / $Z', '$A as $B', '$A ?? $B'), assignment ('<lhs> = <rhs>' with any of " +
-            "those forms or a bare identifier/metavariable on the right), bare metavariable or bare identifier.");
+            "member-chain receivers ('Request.Query[$DATA]', 'Cache.Default.Get($V)') with identifier-literal " +
+            "parts only, binary operators ('$A / $Z', '$A as $B', '$A ?? $B'), assignment ('<lhs> = <rhs>' " +
+            "with any of those forms or a bare identifier/metavariable on the right), bare metavariable or " +
+            "bare identifier.");
     }
 
     private static Expression BuildSingleExpression(LabyrinthPatternNode single, ParameterExpression node, ParameterExpression ctx)
@@ -463,23 +482,19 @@ public sealed class LabyrinthExpressionCompiler
     }
 
     private static Expression BuildAssignmentBody(
-        LabyrinthPatternNode lhs, LabyrinthPatternAst rhs, ParameterExpression node, ParameterExpression ctx)
+        IReadOnlyList<LabyrinthPatternNode> lhsNodes, LabyrinthPatternAst rhs, ParameterExpression node, ParameterExpression ctx)
     {
-        if (lhs.Kind == LabyrinthPatternNodeKind.Ellipsis)
-        {
-            throw new LabyrinthRuleException("Assignment left-hand side cannot be an ellipsis.");
-        }
-
         Expression body = Expression.Equal(
             Expression.Property(node, nameof(ILabyrinthMatchNode.NodeType)),
             Expression.Constant(AssignmentNodeType));
         body = AndAlso(body, Expression.Equal(ArgumentsCount(node), Expression.Constant(2)));
 
-        // Left-hand side: bind (metavariable) or compare (identifier literal).
+        // Left-hand side: bind (metavariable) or compare (identifier literal); a
+        // dotted member chain ('$CMD.CommandText') matches the flat
+        // [operand, DOT, operand, ...] Expression sequence ScanHost.MakeLhs
+        // materializes for member assignments.
         var left = IndexArgumentAt(node, 0);
-        body = AndAlso(body, lhs.Kind == LabyrinthPatternNodeKind.Metavariable
-            ? Expression.Call(ctx, TryBindMethod, Expression.Constant(lhs.MetavariableName), left)
-            : EqualName(left, lhs.Value));
+        body = AndAlso(body, BuildAssignmentLhsBody(lhsNodes, left, ctx));
 
         // Right-hand side (v2): any supported expression shape — a call, a
         // member call with receiver, an index access, a binary operator chain,
@@ -504,12 +519,12 @@ public sealed class LabyrinthExpressionCompiler
             return AndAlso(body, callBody);
         }
 
-        if (TrySplitReceiverCall(rhsNodes, out var callShape))
+        if (TrySplitReceiverCall(rhs.Pattern, rhsNodes, out var callShape))
         {
             return AndAlso(body, BuildReceiverCallBody(callShape, right, ctx));
         }
 
-        if (TrySplitIndexAccess(rhsNodes, out var indexShape))
+        if (TrySplitIndexAccess(rhs.Pattern, rhsNodes, out var indexShape))
         {
             return AndAlso(body, BuildIndexAccessBody(indexShape, right, ctx));
         }
@@ -522,7 +537,67 @@ public sealed class LabyrinthExpressionCompiler
         throw new LabyrinthRuleException(
             $"Assignment right-hand side '{rhs.Pattern}' has an unsupported shape. Supported: " +
             "'<lhs> = Call(<args>)', '<lhs> = $X.Method(<args>)', '<lhs> = $ARR[$I]', " +
-            "'<lhs> = $A / $B' (also %, as, ??), '<lhs> = $DATA', '<lhs> = <identifier>'.");
+            "'<lhs> = Request.Query[$I]' (member-chain receivers, v3), '<lhs> = $A / $B' (also %, as, ??), " +
+            "'<lhs> = $DATA', '<lhs> = <identifier>'.");
+    }
+
+    /// <summary>
+    /// True when the nodes before the top-level <c>=</c> form a valid assignment
+    /// left-hand side: a single operand, or a dotted chain
+    /// <c>operand ('.' operand)+</c> (v3, Minotaur #280 member assignments).
+    /// </summary>
+    private static bool IsAssignmentLhsChain(IReadOnlyList<LabyrinthPatternNode> lhsNodes)
+    {
+        if (lhsNodes.Count == 0 || !IsOperand(lhsNodes[0]))
+        {
+            return false;
+        }
+
+        var i = 1;
+        while (i < lhsNodes.Count)
+        {
+            if (!IsValue(lhsNodes[i], ".") || i + 1 >= lhsNodes.Count || !IsOperand(lhsNodes[i + 1]))
+            {
+                return false;
+            }
+
+            i += 2;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Builds the assignment left-hand side matcher: a single operand binds
+    /// (metavariable) or name-compares (identifier literal); a dotted member
+    /// chain matches MakeLhs's flat [operand, DOT, operand, ...] Expression
+    /// sequence positionally, binding each metavariable part to the
+    /// corresponding interned identifier node.
+    /// </summary>
+    private static Expression BuildAssignmentLhsBody(
+        IReadOnlyList<LabyrinthPatternNode> lhsNodes, Expression leftNode, ParameterExpression ctx)
+    {
+        if (lhsNodes.Count == 1)
+        {
+            var single = lhsNodes[0];
+            return single.Kind == LabyrinthPatternNodeKind.Metavariable
+                ? Expression.Call(ctx, TryBindMethod, Expression.Constant(single.MetavariableName), leftNode)
+                : EqualName(leftNode, single.Value);
+        }
+
+        Expression body = Expression.Equal(
+            Expression.Property(leftNode, nameof(ILabyrinthMatchNode.NodeType)),
+            Expression.Constant(ExpressionNodeType));
+        body = AndAlso(body, Expression.Equal(ArgumentsCount(leftNode), Expression.Constant(lhsNodes.Count)));
+        for (var i = 0; i < lhsNodes.Count; i++)
+        {
+            var part = lhsNodes[i];
+            body = AndAlso(body, part.Kind == LabyrinthPatternNodeKind.Metavariable
+                ? Expression.Call(ctx, TryBindMethod, Expression.Constant(part.MetavariableName), IndexArgumentAt(leftNode, i))
+                : EqualName(IndexArgumentAt(leftNode, i), part.Value));
+        }
+
+        return body;
     }
 
     private static Expression BuildCallBody(
@@ -626,13 +701,29 @@ public sealed class LabyrinthExpressionCompiler
     // Pattern v2 shapes (issue #247)
     // ------------------------------------------------------------------
 
-    /// <summary>A parsed member-call pattern shape: <c>$X.Method(args)</c> or <c>$X?.Method(args)</c>.</summary>
-    private sealed record ReceiverCallShape(
-        LabyrinthPatternNode Receiver, string MethodName, IReadOnlyList<LabyrinthPatternNode> ArgNodes, bool NullConditional);
+    /// <summary>
+    /// A resolved receiver match (v3, Minotaur #280): exactly one of the three
+    /// forms is set. <see cref="Operand"/> keeps v2 semantics (bind a
+    /// metavariable, name-compare an identifier); <see cref="FullName"/> is a
+    /// full literal chain matched against the interned dotted receiver name;
+    /// <see cref="Suffix"/> is a leading-metavariable chain
+    /// (<c>$CMD.Parameters.AddWithValue(...)</c>) — the receiver materializes as
+    /// ONE interned identifier node so the prefix cannot bind, and the literal
+    /// suffix is matched instead (the leading metavariable binds nothing).
+    /// </summary>
+    private sealed record ReceiverSpec(
+        LabyrinthPatternNode? Operand, string? FullName, string? Suffix);
 
-    /// <summary>A parsed index-access pattern shape: <c>$ARR[$I]</c>.</summary>
+    /// <summary>A parsed member-call pattern shape: <c>$X.Method(args)</c>, <c>$X?.Method(args)</c>
+    /// or a member-chain receiver call <c>Cache.Default.Get(args)</c> (v3, Minotaur #280).</summary>
+    private sealed record ReceiverCallShape(
+        ReceiverSpec Receiver, string MethodName,
+        IReadOnlyList<LabyrinthPatternNode> ArgNodes, bool NullConditional);
+
+    /// <summary>A parsed index-access pattern shape: <c>$ARR[$I]</c> or
+    /// <c>Request.Query[$DATA]</c> (v3, Minotaur #280).</summary>
     private sealed record IndexAccessShape(
-        LabyrinthPatternNode Receiver, IReadOnlyList<LabyrinthPatternNode> ArgNodes);
+        ReceiverSpec Receiver, IReadOnlyList<LabyrinthPatternNode> ArgNodes);
 
     /// <summary>A parsed binary-operator chain shape: <c>$A / $B / $C</c>.</summary>
     private sealed record OperatorChainShape(
@@ -660,11 +751,13 @@ public sealed class LabyrinthExpressionCompiler
         node.Kind == LabyrinthPatternNodeKind.Metavariable || IsIdentifierLiteral(node);
 
     /// <summary>
-    /// Recognizes <c>[$X|ident] (.|?.) Name ( args )</c>. The null-conditional
-    /// marker may lex as one token (<c>?.</c>) or as two (<c>? .</c>), depending
-    /// on the target grammar.
+    /// Recognizes <c>[$X|ident] (.|?.) Name ( args )</c> and member-chain receiver
+    /// calls <c>A.B.Method(args)</c>, <c>A.B?.Method(args)</c> (v3, Minotaur #280).
+    /// The null-conditional marker may lex as one token (<c>?.</c>) or as two
+    /// (<c>? .</c>), depending on the target grammar; the chain itself must use
+    /// plain <c>.</c> separators.
     /// </summary>
-    private static bool TrySplitReceiverCall(IReadOnlyList<LabyrinthPatternNode> nodes, out ReceiverCallShape shape)
+    private static bool TrySplitReceiverCall(string pattern, IReadOnlyList<LabyrinthPatternNode> nodes, out ReceiverCallShape shape)
     {
         shape = null!;
         if (nodes.Count < 5 || !IsOperand(nodes[0]))
@@ -672,66 +765,185 @@ public sealed class LabyrinthExpressionCompiler
             return false;
         }
 
+        // Dotted operand chain: when no null-conditional marker follows, the
+        // LAST chain element is the method name and the rest is the receiver
+        // (single-operand receivers keep the v2 bind/compare semantics).
+        var parts = new List<LabyrinthPatternNode> { nodes[0] };
         var i = 1;
-        var nullConditional = false;
-        if (IsValue(nodes[i], "?."))
+        while (i + 1 < nodes.Count && IsValue(nodes[i], ".") && IsOperand(nodes[i + 1]))
         {
-            nullConditional = true;
-            i++;
-        }
-        else if (IsValue(nodes[i], "?") && i + 1 < nodes.Count && IsValue(nodes[i + 1], "."))
-        {
-            nullConditional = true;
+            parts.Add(nodes[i + 1]);
             i += 2;
         }
-        else if (IsValue(nodes[i], "."))
+
+        if (i >= nodes.Count)
         {
+            return false;
+        }
+
+        string methodName;
+        var nullConditional = false;
+        if (IsValue(nodes[i], "?.") || (IsValue(nodes[i], "?") && i + 1 < nodes.Count && IsValue(nodes[i + 1], ".")))
+        {
+            nullConditional = true;
+            i += IsValue(nodes[i], "?.") ? 1 : 2;
+            if (i >= nodes.Count || !IsIdentifierLiteral(nodes[i]) || IsValue(nodes[i], "as"))
+            {
+                return false;
+            }
+
+            methodName = nodes[i].Value;
             i++;
         }
         else
         {
-            return false;
+            if (parts.Count < 2)
+            {
+                return false;
+            }
+
+            var last = parts[^1];
+            if (!IsIdentifierLiteral(last) || IsValue(last, "as"))
+            {
+                return false;
+            }
+
+            methodName = last.Value;
+            parts.RemoveAt(parts.Count - 1);
         }
 
-        if (i >= nodes.Count || !IsIdentifierLiteral(nodes[i]) || IsValue(nodes[i], "as"))
-        {
-            return false;
-        }
-
-        var methodName = nodes[i].Value;
-        i++;
         if (i >= nodes.Count || !IsOpenParen(nodes[i]) || !IsCloseParen(nodes[^1]) || i == nodes.Count - 1)
         {
             return false;
         }
 
-        var argNodes = nodes.Skip(i + 1).Take(nodes.Count - i - 2).ToList();
-        shape = new ReceiverCallShape(nodes[0], methodName, argNodes, nullConditional);
-        return true;
-    }
-
-    /// <summary>Recognizes <c>[$ARR|ident] [ args ]</c>.</summary>
-    private static bool TrySplitIndexAccess(IReadOnlyList<LabyrinthPatternNode> nodes, out IndexAccessShape shape)
-    {
-        shape = null!;
-        if (nodes.Count < 3 || !IsOperand(nodes[0]) || !IsValue(nodes[1], "[") || !IsValue(nodes[^1], "]"))
-        {
-            return false;
-        }
-
-        if (nodes.Count == 3)
-        {
-            shape = new IndexAccessShape(nodes[0], Array.Empty<LabyrinthPatternNode>());
-            return true;
-        }
-
-        var argNodes = nodes.Skip(2).Take(nodes.Count - 3).ToList();
-        shape = new IndexAccessShape(nodes[0], argNodes);
+        shape = new ReceiverCallShape(ResolveReceiverChain(pattern, parts), methodName,
+            nodes.Skip(i + 1).Take(nodes.Count - i - 2).ToList(), nullConditional);
         return true;
     }
 
     /// <summary>
-    /// Recognizes <c>operand (op operand)+</c> with op in <c>/</c>, <c>%</c>, <c>as</c>, <c>??</c>
+    /// Recognizes <c>[$ARR|ident] [ args ]</c> and member-chain index accesses
+    /// <c>Request.Query[$DATA]</c> (v3, Minotaur #280): the receiver chain before
+    /// the opening bracket must be a plain dotted operand chain.
+    /// </summary>
+    private static bool TrySplitIndexAccess(string pattern, IReadOnlyList<LabyrinthPatternNode> nodes, out IndexAccessShape shape)
+    {
+        shape = null!;
+        if (nodes.Count < 3 || !IsValue(nodes[^1], "]"))
+        {
+            return false;
+        }
+
+        var open = -1;
+        for (var i = 1; i < nodes.Count - 1; i++)
+        {
+            if (IsValue(nodes[i], "["))
+            {
+                open = i;
+                break;
+            }
+        }
+
+        if (open < 1)
+        {
+            return false;
+        }
+
+        var parts = new List<LabyrinthPatternNode>();
+        if (!TryParseReceiverChain(nodes, 0, open, parts))
+        {
+            return false;
+        }
+
+        shape = new IndexAccessShape(ResolveReceiverChain(pattern, parts),
+            nodes.Skip(open + 1).Take(nodes.Count - open - 2).ToList());
+        return true;
+    }
+
+    /// <summary>
+    /// Parses a dotted operand chain <c>operand ('.' operand)*</c> between
+    /// <paramref name="start"/> (inclusive) and <paramref name="end"/> (exclusive),
+    /// requiring the segment to be consumed exactly. Returns false when the
+    /// segment is not a plain dotted chain of operands.
+    /// </summary>
+    private static bool TryParseReceiverChain(
+        IReadOnlyList<LabyrinthPatternNode> nodes, int start, int end, List<LabyrinthPatternNode> parts)
+    {
+        parts.Clear();
+        if (start >= end || !IsOperand(nodes[start]))
+        {
+            return false;
+        }
+
+        parts.Add(nodes[start]);
+        var i = start + 1;
+        while (i + 1 < end && IsValue(nodes[i], ".") && IsOperand(nodes[i + 1]))
+        {
+            parts.Add(nodes[i + 1]);
+            i += 2;
+        }
+
+        return i == end;
+    }
+
+    /// <summary>
+    /// Resolves a parsed receiver chain to a <see cref="ReceiverSpec"/>: a
+    /// single operand keeps v2 semantics; a full literal chain matches the
+    /// interned dotted receiver name; a chain LED by a metavariable matches
+    /// the literal suffix (the prefix cannot bind — ScanHost interns
+    /// <c>cmd.Parameters</c> as ONE identifier node). A metavariable in the
+    /// MIDDLE of a chain is unsupported and fails fast.
+    /// </summary>
+    private static ReceiverSpec ResolveReceiverChain(
+        string pattern,
+        IReadOnlyList<LabyrinthPatternNode> parts)
+    {
+        if (parts.Count == 1)
+        {
+            return new ReceiverSpec(parts[0], null, null);
+        }
+
+        if (parts[0].Kind == LabyrinthPatternNodeKind.Metavariable)
+        {
+            for (var i = 1; i < parts.Count; i++)
+            {
+                if (parts[i].Kind == LabyrinthPatternNodeKind.Metavariable || !IsIdentifierLiteral(parts[i]))
+                {
+                    throw new LabyrinthRuleException(
+                        $"Pattern '{pattern}' has an invalid member-chain part '{parts[i].Value}'.");
+                }
+            }
+
+            return new ReceiverSpec(
+                null,
+                null,
+                "." + string.Join(".", parts.Skip(1).Select(p => p.Value)));
+        }
+
+        foreach (var part in parts)
+        {
+            if (part.Kind == LabyrinthPatternNodeKind.Metavariable)
+            {
+                throw new LabyrinthRuleException(
+                    $"Pattern '{pattern}' has a metavariable in the middle of a member chain; " +
+                    "the receiver materializes as one interned identifier node, so a mid-chain " +
+                    "metavariable cannot bind. Use a leading metavariable ('$CMD.Parameters.AddWithValue(...)'), " +
+                    "a full literal chain ('Request.Query[$DATA]') or a single-operand receiver ('$ARR[$DATA]').");
+            }
+
+            if (!IsIdentifierLiteral(part))
+            {
+                throw new LabyrinthRuleException(
+                    $"Pattern '{pattern}' has an invalid member-chain receiver part '{part.Value}'.");
+            }
+        }
+
+        return new ReceiverSpec(null, string.Join(".", parts.Select(p => p.Value)), null);
+    }
+
+    /// <summary>
+    /// Recognizes <c>operand (op operand)+</c> with op in <c>+</c>, <c>/</c>, <c>%</c>, <c>as</c>, <c>??</c>
     /// (<c>??</c> may lex as one token or as two <c>?</c>). Operands must be single
     /// tokens (metavariable or identifier); anything else is not an operator chain.
     /// </summary>
@@ -786,6 +998,35 @@ public sealed class LabyrinthExpressionCompiler
     }
 
     /// <summary>
+    /// Builds the receiver match for a member-call or index-access shape: a
+    /// full literal chain compares the receiver's interned dotted name; a
+    /// leading-metavariable chain matches the receiver name's literal suffix;
+    /// a single operand binds (metavariable) or name-compares (identifier
+    /// literal).
+    /// </summary>
+    private static Expression BuildReceiverOperandBody(ReceiverSpec spec, Expression receiver, ParameterExpression ctx)
+    {
+        if (spec.FullName is { } fullName)
+        {
+            return EqualName(receiver, fullName);
+        }
+
+        if (spec.Suffix is { } suffix)
+        {
+            return Expression.Call(
+                Expression.Property(receiver, nameof(ILabyrinthMatchNode.Name)),
+                EndsWithMethod,
+                Expression.Constant(suffix),
+                Expression.Constant(StringComparison.Ordinal));
+        }
+
+        var operand = spec.Operand!;
+        return operand.Kind == LabyrinthPatternNodeKind.Metavariable
+            ? Expression.Call(ctx, TryBindMethod, Expression.Constant(operand.MetavariableName), receiver)
+            : EqualName(receiver, operand.Value);
+    }
+
+    /// <summary>
     /// Builds a member-call matcher: FunctionCall with the given method name,
     /// receiver bound or name-compared, and (for plain <c>.</c> patterns)
     /// <see cref="ILabyrinthMatchNode.IsNullConditional"/> == false;
@@ -807,9 +1048,7 @@ public sealed class LabyrinthExpressionCompiler
         body = AndAlso(body, Expression.NotEqual(
             receiver,
             Expression.Constant(null, typeof(ILabyrinthMatchNode))));
-        body = AndAlso(body, shape.Receiver.Kind == LabyrinthPatternNodeKind.Metavariable
-            ? Expression.Call(ctx, TryBindMethod, Expression.Constant(shape.Receiver.MetavariableName), receiver)
-            : EqualName(receiver, shape.Receiver.Value));
+        body = AndAlso(body, BuildReceiverOperandBody(shape.Receiver, receiver, ctx));
 
         return AndAlso(body, BuildArgumentsBody(shape.ArgNodes, callNode, ctx));
     }
@@ -829,9 +1068,7 @@ public sealed class LabyrinthExpressionCompiler
         body = AndAlso(body, Expression.NotEqual(
             receiver,
             Expression.Constant(null, typeof(ILabyrinthMatchNode))));
-        body = AndAlso(body, shape.Receiver.Kind == LabyrinthPatternNodeKind.Metavariable
-            ? Expression.Call(ctx, TryBindMethod, Expression.Constant(shape.Receiver.MetavariableName), receiver)
-            : EqualName(receiver, shape.Receiver.Value));
+        body = AndAlso(body, BuildReceiverOperandBody(shape.Receiver, receiver, ctx));
 
         return AndAlso(body, BuildArgumentsBody(shape.ArgNodes, indexNode, ctx));
     }
@@ -914,17 +1151,21 @@ public sealed class LabyrinthExpressionCompiler
 
         foreach (var n in argNodes)
         {
-            switch (n.TokenType)
+            // Value-based detection (v3, Minotaur #279): the target grammar may
+            // tokenize "," as COMMA or as any punctuation/operator token rule.
+            if ((n.TokenType == "COMMA" || IsValue(n, ",")) && depth == 0)
             {
-                case "LPAREN":
-                    depth++;
-                    break;
-                case "RPAREN":
-                    depth--;
-                    break;
-                case "COMMA" when depth == 0:
-                    AddCurrent(args, current);
-                    continue;
+                AddCurrent(args, current);
+                continue;
+            }
+
+            if (IsOpenParen(n))
+            {
+                depth++;
+            }
+            else if (IsCloseParen(n))
+            {
+                depth--;
             }
 
             current.Add(n);
