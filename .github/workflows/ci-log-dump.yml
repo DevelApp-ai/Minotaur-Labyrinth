@@ -1,0 +1,43 @@
+name: Temporary engine-run log dump
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  checks: read
+  actions: read
+  issues: write
+
+jobs:
+  dump:
+    if: github.event.pull_request.head.ref == 'vibe/java-md5-fixture-ab407c'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        with:
+          script: |
+            const target = 'engine-run';
+            const head = context.sha;
+            let run = null;
+            for (let i = 0; i < 20; i++) {
+              const checks = await github.rest.checks.listForRef({ owner: context.repo.owner, repo: context.repo.repo, ref: head });
+              const c = (checks.data.check_runs || []).find(function (x) { return x.name === target; });
+              if (c && c.status === 'completed') { run = c; break; }
+              await new Promise(function (r) { setTimeout(r, 30000); });
+            }
+            if (!run) {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body: 'dump: engine-run not completed within polling window for head ' + head.slice(0, 8) });
+              return;
+            }
+            let body = 'engine-run log for head ' + head.slice(0, 8) + ' (' + run.conclusion + '):\n';
+            const m = (run.details_url || '').match(/\/job\/(\d+)/);
+            if (m) {
+              const logs = await github.request('GET /repos/{owner}{repo}/actions/jobs/{job_id}/logs', { owner: context.repo.owner, repo: context.repo.repo, job_id: Number(m[1]) });
+              const text = logs.data || '';
+              const lines = String(text).split('\n');
+              body += '~~~\n' + lines.slice(-250).join('\n') + '\n~~~';
+            } else {
+              body += 'no job id parsed from ' + run.details_url;
+            }
+            await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body: body });
