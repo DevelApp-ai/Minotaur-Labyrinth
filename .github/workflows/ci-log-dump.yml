@@ -33,7 +33,7 @@ jobs:
             let body = 'engine-run log for head ' + head.slice(0, 8) + ' (' + run.conclusion + '):\n';
             const m = (run.details_url || '').match(/\/job\/(\d+)/);
             if (m) {
-              const logs = await github.request('GET /repos/{owner}{repo}/actions/jobs/{job_id}/logs', { owner: context.repo.owner, repo: context.repo.repo, job_id: Number(m[1]) });
+              const logs = await github.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs', { owner: context.repo.owner, repo: context.repo.repo, job_id: Number(m[1]) });
               const text = logs.data || '';
               const lines = String(text).split('\n');
               body += '~~~\n' + lines.slice(-250).join('\n') + '\n~~~';
