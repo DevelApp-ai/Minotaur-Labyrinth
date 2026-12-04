@@ -45,8 +45,8 @@ jobs:
                     body += '### ' + job.name + NL;
                     const res = await github.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs', { owner, repo, job_id: job.id });
                     const lines = String(res.data).split(NL);
-                    const errLines = lines.filter(function (l) { return /\[diag\]|error|exception|failed|assert/i.test(l); }).slice(0, 140);
-                    const tail = errLines.length ? errLines.join(NL) : lines.slice(-80).join(NL);
+                    const keep = lines.filter(function (l) { return /PASS|FAIL|corpus|case|verify/i.test(l) || l.includes('~~~'); });
+                    const tail = (keep.length > 20 ? keep.join(NL) : lines.slice(-300).join(NL));
                     body += '```' + NL + tail + NL + '```' + NL + NL;
                   }
                 }
