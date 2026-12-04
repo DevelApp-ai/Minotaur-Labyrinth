@@ -43,7 +43,12 @@ jobs:
                   for (const job of jobs.data.jobs) {
                     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
                     body += '### ' + job.name + NL;
-                    const res = await github.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs', { owner, repo, job_id: job.id });
+                    let res = null;
+                    for (let attempt = 0; attempt < 4 && !res; attempt++) {
+                      try { res = await github.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs', { owner, repo, job_id: job.id }); }
+                      catch (e3) { core.info('log fetch attempt ' + attempt + ' failed: ' + String(e3 && e3.message || e3)); await sleep(20000); }
+                    }
+                    if (!res) throw new Error('log fetch failed after 4 attempts');
                     const lines = String(res.data).split(NL);
                     const keep = lines.filter(function (l) { return /PASS|FAIL|corpus|case|verify/i.test(l) || l.includes('~~~'); });
                     const tail = (keep.length > 20 ? keep.join(NL) : lines.slice(-300).join(NL));
