@@ -18,6 +18,9 @@ rules:
       - pattern: "$HTML = $PREFIX + $DATA"
         from: $DATA
         to: $HTML
+      - pattern: "$HTML = $PREFIX + $DATA"
+        from: $DATA
+        to: $HTML
     sanitizers:
       - pattern: "$EL.textContent = $HTML"
   - id: js-command-injection
