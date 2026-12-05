@@ -51,6 +51,7 @@ rules:
       - pattern: "request.args[$DATA]"
     sinks:
       - pattern: "pickle.loads($DATA)"
+      - pattern: "pickle.loads(request.args[$DATA])"
   - id: python-eval
     severity: ERROR
     message: "eval() on untrusted input can execute arbitrary code."
