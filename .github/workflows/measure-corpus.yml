@@ -1,0 +1,38 @@
+name: measure-corpus
+
+# Reproducible coverage + analysis-cost measurement for the Labyrinth corpus
+# (Minotaur#246 LAB track; Labyrinth #4/#5 — feeds the article measurement
+# amendments #8/#289). Runs verify-corpus --json (Minotaur#308) against
+# Minotaur main, prints the per-case matrix, and uploads the JSON report as a
+# workflow artifact. Advisory: never blocks merges.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: DevelApp-ai/Minotaur
+          ref: main
+          path: minotaur
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet build minotaur/src/Minotaur.Cli/Minotaur.Cli.csproj --configuration Release
+      - name: Run corpus measurement
+        run: |
+          python3 scripts/measure_corpus.py \
+            --cli minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll \
+            --json-out results/coverage-matrix.json || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-matrix
+          path: results/coverage-matrix.json
