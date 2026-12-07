@@ -3,6 +3,10 @@
   "cwe": "CWE-798",
   "source": "Authored for Minotaur-Labyrinth (CWE-798 hardcoded credentials); language-neutral config-grammar case",
   "findings": [
-    { "file": "vulnerable.json", "line": 2, "severity": "ERROR" }
+    {
+      "file": "vulnerable.json",
+      "line": 1,
+      "severity": "ERROR"
+    }
   ]
 }
