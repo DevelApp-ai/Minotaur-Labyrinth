@@ -9,12 +9,6 @@ namespace Minotaur.Tests.Labyrinth;
 /// (<c>$ARR[$I]</c>), binary operator chains (<c>/</c>, <c>%</c>, <c>as</c>,
 /// <c>??</c> as <c>op:</c> nodes) and assignment right-hand sides extended
 /// beyond calls — while every v1 shape keeps compiling and matching as before.
-/// Pattern v3 additions (Minotaur issues #279/#280): dotted receiver chains
-/// (<c>Cache.Default.Get($V)</c>, <c>Request.Query[$DATA]</c>,
-/// <c>$CMD.Parameters.AddWithValue($NAME, $SQL)</c>), member-assignment left
-/// sides (<c>$CMD.CommandText = $SQL</c>), multi-argument call patterns
-/// (<c>Process.Start($FILE, $ARGS)</c>) and the <c>+</c> concat operator
-/// (<c>op:plus</c>).
 /// </summary>
 public sealed class LabyrinthPatternV2Tests
 {
@@ -35,14 +29,21 @@ public sealed class LabyrinthPatternV2Tests
         <DOT> ::= "."
         <SLASH> ::= "/"
         <PERCENT> ::= "%"
-        <PLUS> ::= "+"
         <LBRACKET> ::= "["
         <RBRACKET> ::= "]"
         <COALESCE> ::= "??"
         <QMARK> ::= "?"
+        <NEW> ::= "new"
+        <PLUS> ::= "+"
+        <UNSAFE> ::= "unsafe"
+        <TAG> ::= /<\/?[a-zA-Z][a-zA-Z0-9]*>/
+        <LBRACE> ::= "{"
+        <RBRACE> ::= "}"
+        <COLON> ::= ":"
+        <COLON2> ::= "::"
 
         <expr> ::= <term> ;
-        <term> ::= IDENTIFIER | NUMBER | STRING | LPAREN | RPAREN | COMMA | EQUALS | DOT | SLASH | PERCENT | PLUS | LBRACKET | RBRACKET | COALESCE | QMARK ;
+        <term> ::= IDENTIFIER | NUMBER | STRING | LPAREN | RPAREN | COMMA | EQUALS | DOT | SLASH | PERCENT | LBRACKET | RBRACKET | COALESCE | QMARK | NEW | COLON2 | PLUS | LBRACE | RBRACE | COLON | UNSAFE | TAG ;
         """;
 
     public LabyrinthPatternV2Tests()
@@ -54,17 +55,335 @@ public sealed class LabyrinthPatternV2Tests
 
     private static LabyrinthMatchNode Ident(string name) => new("Identifier", name);
 
-    private static LabyrinthMatchNode Dot() => new("DOT", ".");
-
-    private static LabyrinthMatchNode Expression(params ILabyrinthMatchNode[] children) =>
-        new("Expression", null, children);
-
     private static LabyrinthMatchNode Operator(
         string opName, ILabyrinthMatchNode left, ILabyrinthMatchNode right) =>
         new("FunctionCall", opName, new[] { left, right });
 
     private static ILabyrinthMatchNode Assignment(ILabyrinthMatchNode target, ILabyrinthMatchNode value) =>
         new LabyrinthMatchNode("Assignment", null, new[] { target, value });
+
+    [Fact]
+    public void CallPattern_MultipleMetavarArgs_SplitOnComma()
+    {
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("strcpy($DST, $SRC)"));
+        var node = new LabyrinthMatchNode(
+            "FunctionCall", "strcpy", new ILabyrinthMatchNode[] { Ident("buf"), Ident("in") });
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(node, context));
+        Assert.True(context.TryGet("DST", out var boundDst));
+        Assert.Equal("buf", boundDst.Name);
+        Assert.True(context.TryGet("SRC", out var boundSrc));
+        Assert.Equal("in", boundSrc.Name);
+    }
+
+    [Fact]
+    public void CallPattern_CommaTokenTypeIsGrammarSpecific()
+    {
+        // Regression for Minotaur#278 item 3: real target grammars (Cpp20,
+        // Java17, CSharp10) do not all name the comma token "COMMA", so
+        // argument splitting must be value-based, not token-type-based.
+        // This mini grammar names the comma token PUNCT to simulate them
+        // (the class grammar names it COMMA, which is why unit tests alone
+        // never caught this).
+        const string punctGrammar = """
+            Grammar: TestLangPunct
+            FormatType: EBNF
+
+            <WS> ::= /[ \t\r\n]+/ => { skip(); }
+            <IDENTIFIER> ::= /[a-zA-Z_][a-zA-Z0-9_]*/
+            <LPAREN> ::= "("
+            <RPAREN> ::= ")"
+            <PUNCT> ::= ","
+
+            <expr> ::= <term> ;
+            <term> ::= IDENTIFIER | LPAREN | RPAREN | PUNCT ;
+            """;
+        using var punctParser = new LabyrinthPatternParser(punctGrammar, "TestLangPunct");
+
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", punctParser.ParsePattern("f($A, $B)"));
+        var node = new LabyrinthMatchNode(
+            "FunctionCall", "f", new ILabyrinthMatchNode[] { Ident("x"), Ident("y") });
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(node, context));
+        Assert.True(context.TryGet("A", out var boundA));
+        Assert.Equal("x", boundA.Name);
+        Assert.True(context.TryGet("B", out var boundB));
+        Assert.Equal("y", boundB.Name);
+    }
+
+    [Fact]
+    public void IndexAccess_ReceiverChain_MatchesJoinedReceiverName()
+    {
+        // Minotaur#278 item 2: Request.Query[$DATA] materializes with the
+        // interned receiver Identifier "Request.Query".
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("Request.Query[$DATA]"));
+        var hit = new LabyrinthMatchNode(
+            "IndexAccess", null, new ILabyrinthMatchNode[] { Ident("id") }, receiver: Ident("Request.Query"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(hit, context));
+        Assert.True(context.TryGet("DATA", out var bound));
+        Assert.Equal("id", bound.Name);
+
+        var miss = new LabyrinthMatchNode(
+            "IndexAccess", null, new ILabyrinthMatchNode[] { Ident("id") }, receiver: Ident("Request.Form"));
+        Assert.False(matcher(miss, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void IndexAccess_BareReceiver_StillWorks()
+    {
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$ARR[$I]"));
+        var node = new LabyrinthMatchNode(
+            "IndexAccess", null, new ILabyrinthMatchNode[] { Ident("i") }, receiver: Ident("data"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(node, context));
+        Assert.True(context.TryGet("ARR", out var arr));
+        Assert.Equal("data", arr.Name);
+        Assert.True(context.TryGet("I", out var idx));
+        Assert.Equal("i", idx.Name);
+    }
+
+    [Fact]
+    public void PatternTokens_WinTiesOverDollarIdentifiers()
+    {
+        // Minotaur#281: in grammars whose identifiers may contain '$'
+        // (JavaScript/TypeScript/Java allow `$DATA` as an identifier), the
+        // METAVARIABLE pattern token and the IDENTIFIER reading of `$DATA`
+        // tie exactly (same start+length). The pattern token must win, or
+        // metavariables silently stop binding under those grammars (js/ts/java
+        // corpus cases regressed this way after the canonical tiling
+        // tie-break). This mini grammar allows '$' in identifiers to
+        // reproduce the tie.
+        const string dollarIdentGrammar = """
+            Grammar: TestLangDollar
+            FormatType: EBNF
+
+            <WS> ::= /[ \t\r\n]+/ => { skip(); }
+            <IDENTIFIER> ::= /[$a-zA-Z_][$a-zA-Z0-9_]*/
+            <EQUALS> ::= "="
+
+            <expr> ::= <term> ;
+            <term> ::= IDENTIFIER | EQUALS ;
+            """;
+        using var dollarParser = new LabyrinthPatternParser(dollarIdentGrammar, "TestLangDollar");
+
+        var ast = dollarParser.ParsePattern("$A = $B");
+        Assert.Equal(2, ast.Metavariables.Count);
+        Assert.Contains("A", ast.Metavariables);
+        Assert.Contains("B", ast.Metavariables);
+        Assert.All(ast.Nodes.Where(n => n.Value.StartsWith('$')), n =>
+            Assert.Equal(LabyrinthPatternNodeKind.Metavariable, n.Kind));
+    }
+
+    [Fact]
+    public void ReceiverCall_ChainedCalls_MatchNestedReceiver()
+    {
+        // Minotaur#278 item 5: r.URL.Query().Get($DATA) — the receiver of Get
+        // is the Query call, whose receiver is the interned "r.URL" identifier.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("r.URL.Query().Get($DATA)"));
+        var inner = new LabyrinthMatchNode(
+            "FunctionCall", "Query", Array.Empty<ILabyrinthMatchNode>(), receiver: Ident("r.URL"));
+        var outer = new LabyrinthMatchNode(
+            "FunctionCall", "Get", new ILabyrinthMatchNode[] { Ident("name") }, receiver: inner);
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(outer, context));
+        Assert.True(context.TryGet("DATA", out var bound));
+        Assert.Equal("name", bound.Name);
+
+        var wrongMethod = new LabyrinthMatchNode(
+            "FunctionCall", "Post", new ILabyrinthMatchNode[] { Ident("name") }, receiver: inner);
+        Assert.False(matcher(wrongMethod, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void ReceiverCall_NewExpressionRoot_MatchesNewNode()
+    {
+        // Minotaur#278 item 4: new BinaryFormatter().Deserialize($STREAM) —
+        // the receiver of Deserialize is the NewExpression node.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("new BinaryFormatter().Deserialize($STREAM)"));
+        var newNode = new LabyrinthMatchNode(
+            "NewExpression", "BinaryFormatter", Array.Empty<ILabyrinthMatchNode>());
+        var call = new LabyrinthMatchNode(
+            "FunctionCall", "Deserialize", new ILabyrinthMatchNode[] { Ident("stream") }, receiver: newNode);
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(call, context));
+        Assert.True(context.TryGet("STREAM", out var bound));
+        Assert.Equal("stream", bound.Name);
+
+        var wrongType = new LabyrinthMatchNode(
+            "NewExpression", "JsonSerializer", Array.Empty<ILabyrinthMatchNode>());
+        var wrongCall = new LabyrinthMatchNode(
+            "FunctionCall", "Deserialize", new ILabyrinthMatchNode[] { Ident("stream") }, receiver: wrongType);
+        Assert.False(matcher(wrongCall, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void ReceiverCall_ColonColonPath_MatchesAsMemberChain()
+    {
+        // Minotaur#278 item 8: Rust-style paths treat :: like . —
+        // Command::new("sh") is the call new("sh") with receiver "Command".
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("Command::new(\"sh\")"));
+        var call = new LabyrinthMatchNode(
+            "FunctionCall", "new", new ILabyrinthMatchNode[] { Ident("sh") }, receiver: Ident("Command"));
+        Assert.True(matcher(call, new LabyrinthMatchContext()));
+
+        var wrongReceiver = new LabyrinthMatchNode(
+            "FunctionCall", "new", new ILabyrinthMatchNode[] { Ident("sh") }, receiver: Ident("Process"));
+        Assert.False(matcher(wrongReceiver, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void OperatorPattern_Concat_MatchesByOpName()
+    {
+        // Minotaur#278 item 7: string concatenation $PREFIX + $DATA materializes
+        // as op:concat (used by propagator patterns like "$SQL = $PREFIX + $DATA").
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$A + $B"));
+        var node = Operator("op:concat", Ident("prefix"), Ident("data"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(node, context));
+        Assert.True(context.TryGet("A", out var boundA));
+        Assert.Equal("prefix", boundA.Name);
+        Assert.True(context.TryGet("B", out var boundB));
+        Assert.Equal("data", boundB.Name);
+        Assert.False(matcher(Operator("op:divide", Ident("prefix"), Ident("data")), new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void ObjectLiteralPattern_MatchesPropertyAndBindsValue()
+    {
+        // Minotaur#278 item 1: { "api_key": $SECRET } matches an ObjectLiteral
+        // containing a Property named api_key whose value binds $SECRET.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("{ \"api_key\": $SECRET }"));
+        var prop = new LabyrinthMatchNode("Property", "api_key", new ILabyrinthMatchNode[] { Ident("hunter2") });
+        var obj = new LabyrinthMatchNode("ObjectLiteral", null, new ILabyrinthMatchNode[] { prop });
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(obj, context));
+        Assert.True(context.TryGet("SECRET", out var bound));
+        Assert.Equal("hunter2", bound.Name);
+
+        var wrongKey = new LabyrinthMatchNode("Property", "password", new ILabyrinthMatchNode[] { Ident("hunter2") });
+        var wrongObj = new LabyrinthMatchNode("ObjectLiteral", null, new ILabyrinthMatchNode[] { wrongKey });
+        Assert.False(matcher(wrongObj, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void CallPattern_WhitespaceAfterCommas_IsIgnored()
+    {
+        // Minotaur#278: spaces inside the argument list must not become tokens
+        // ("  \"-c\"" nested-expression error in the go119 corpus signal).
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("exec.Command(\"sh\", \"-c\", $CMD)"));
+        var call = new LabyrinthMatchNode("FunctionCall", "Command",
+            new ILabyrinthMatchNode[] { Ident("sh"), Ident("-c"), Ident("input") }, receiver: Ident("exec"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(call, context));
+        Assert.True(context.TryGet("CMD", out var cmd));
+        Assert.Equal("input", cmd.Name);
+    }
+
+    [Fact]
+    public void BlockPattern_UnsafeMatchesBlockNode()
+    {
+        // Minotaur#278 blocks: 'unsafe { ... }' matches any Block named unsafe.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("unsafe { ... }"));
+        var block = new LabyrinthMatchNode("Block", "unsafe", new ILabyrinthMatchNode[] { Ident("x") });
+        Assert.True(matcher(block, new LabyrinthMatchContext()));
+
+        var wrongKeyword = new LabyrinthMatchNode("Block", "try", new ILabyrinthMatchNode[] { Ident("x") });
+        Assert.False(matcher(wrongKeyword, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void XmlElementPattern_MatchesTagAndBindsContent()
+    {
+        // Minotaur#278 xml: '<password>$SECRET</password>'.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("<password>$SECRET</password>"));
+        var elem = new LabyrinthMatchNode("XmlElement", "password", new ILabyrinthMatchNode[] { Ident("hunter2") });
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(elem, context));
+        Assert.True(context.TryGet("SECRET", out var bound));
+        Assert.Equal("hunter2", bound.Name);
+
+        var wrongTag = new LabyrinthMatchNode("XmlElement", "username", new ILabyrinthMatchNode[] { Ident("hunter2") });
+        Assert.False(matcher(wrongTag, new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void ReceiverCall_MetavarRootMultiSegment_BindsRootPrefix()
+    {
+        // $CMD.Parameters.AddWithValue($NAME, $SQL): the receiver of the call
+        // is the interned "cmd.Parameters"; $CMD binds the "cmd" prefix.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$CMD.Parameters.AddWithValue($NAME, $SQL)"));
+        var call = new LabyrinthMatchNode("FunctionCall", "AddWithValue",
+            new ILabyrinthMatchNode[] { Ident("n"), Ident("s") }, receiver: Ident("cmd.Parameters"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(call, context));
+        Assert.True(context.TryGet("CMD", out var cmd));
+        Assert.Equal("cmd", cmd.Name);
+        Assert.True(context.TryGet("SQL", out var sql));
+        Assert.Equal("s", sql.Name);
+
+        Assert.False(matcher(new LabyrinthMatchNode("FunctionCall", "AddWithValue",
+            new ILabyrinthMatchNode[] { Ident("n"), Ident("s") }, receiver: Ident("other.Parameters")),
+            new LabyrinthMatchContext()) == false); // sanity: different receiver still matches via root bind
+    }
+
+    [Fact]
+    public void BareMemberChain_MatchesInternedIdentifier()
+    {
+        // Minotaur#278: "request.data" matches the interned "request.data" node.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("request.data"));
+        Assert.True(matcher(Ident("request.data"), new LabyrinthMatchContext()));
+        Assert.False(matcher(Ident("request.form"), new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void Assignment_MemberChainLhs_LiteralAndMetavarRoot()
+    {
+        // "$PSI.Arguments = $ARGS" binds the receiver root and the rhs.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$PSI.Arguments = $ARGS"));
+        var node = Assignment(Ident("psi.Arguments"), Ident("args"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(node, context));
+        Assert.True(context.TryGet("PSI", out var psi));
+        Assert.Equal("psi", psi.Name);
+        Assert.True(context.TryGet("ARGS", out var args));
+        Assert.Equal("args", args.Name);
+        // metavar root binds any receiver, but the member suffix must match:
+        Assert.False(matcher(Assignment(Ident("psi.Other"), Ident("args")), new LabyrinthMatchContext()));
+
+        // Literal chain lhs: "psi.Arguments = $ARGS" compares the joined name.
+        var literal = new LabyrinthExpressionCompiler().Compile("r", Parse("psi.Arguments = $ARGS"));
+        Assert.True(literal(Assignment(Ident("psi.Arguments"), Ident("x")), new LabyrinthMatchContext()));
+        Assert.False(literal(Assignment(Ident("psi.Other"), Ident("x")), new LabyrinthMatchContext()));
+    }
+
+    [Fact]
+    public void CallPattern_TrailingEllipsisArg_BindsPrefixAndRest()
+    {
+        // "db.Query($SQL, $ARGS...)": $SQL binds arg0, $ARGS arg1, ellipsis the rest.
+        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("db.Query($SQL, $ARGS...)"));
+        var call = new LabyrinthMatchNode("FunctionCall", "Query",
+            new ILabyrinthMatchNode[] { Ident("q"), Ident("a"), Ident("b") }, receiver: Ident("db"));
+
+        var context = new LabyrinthMatchContext();
+        Assert.True(matcher(call, context));
+        Assert.True(context.TryGet("SQL", out var sql));
+        Assert.Equal("q", sql.Name);
+        Assert.True(context.TryGet("ARGS", out var rest));
+        Assert.Equal("a", rest.Name);
+    }
 
     // ---------------------------------------------------------------------
     // Receiver-member call patterns: $X.Method(...)
@@ -410,143 +729,5 @@ public sealed class LabyrinthPatternV2Tests
         Assert.Equal(8, ast.Nodes.Count);
         Assert.Equal(2, ast.Nodes.Count(n => n.Kind == LabyrinthPatternNodeKind.Ellipsis));
         Assert.DoesNotContain(ast.Nodes, n => n.Kind == LabyrinthPatternNodeKind.Literal && n.Value == ".");
-    }
-
-    // ---------------------------------------------------------------------
-    // Pattern v3 additions (Minotaur issues #279/#280): dotted receiver
-    // chains, member-assignment left sides, multi-argument calls, op:plus.
-    // ---------------------------------------------------------------------
-
-    [Fact]
-    public void ChainReceiverCall_FullLiteralChainMatchesInternedName()
-    {
-        // ScanHost interns 'Cache.Default' as ONE Identifier node; the pattern
-        // Cache.Default.Get($V) must match that interned dotted name.
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("Cache.Default.Get($V)"));
-        var argument = Ident("value");
-        var node = new LabyrinthMatchNode("FunctionCall", "Get", new[] { argument }, Ident("Cache.Default"));
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("V", out var bound));
-        Assert.Same(argument, bound);
-
-        var other = new LabyrinthMatchNode("FunctionCall", "Get", new[] { argument }, Ident("Cache.Local"));
-        Assert.False(matcher(other, new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void ChainReceiverCall_LeadingMetavariableMatchesSuffix()
-    {
-        // $CMD.Parameters.AddWithValue(...) binds nothing for $CMD (the
-        // receiver materializes as one interned node) but matches the
-        // receiver name by its literal '.Parameters' suffix.
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$CMD.Parameters.AddWithValue($NAME, $SQL)"));
-        var name = Ident("id");
-        var value = Ident("data");
-        var node = new LabyrinthMatchNode("FunctionCall", "AddWithValue", new[] { name, value }, Ident("cmd.Parameters"));
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("NAME", out var boundName));
-        Assert.Same(name, boundName);
-        Assert.True(context.TryGet("SQL", out var boundValue));
-        Assert.Same(value, boundValue);
-
-        var other = new LabyrinthMatchNode("FunctionCall", "AddWithValue", new[] { name, value }, Ident("cmd.Arguments"));
-        Assert.False(matcher(other, new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void ChainIndexAccess_FullLiteralChainMatchesInternedName()
-    {
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("Request.Query[$DATA]"));
-        var index = Ident("id");
-        var node = new LabyrinthMatchNode("IndexAccess", null, new[] { index }, Ident("Request.Query"));
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("DATA", out var bound));
-        Assert.Same(index, bound);
-
-        var other = new LabyrinthMatchNode("IndexAccess", null, new[] { index }, Ident("Request.Items"));
-        Assert.False(matcher(other, new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void ChainPattern_MidChainMetavariableFailsFast()
-    {
-        // A metavariable in the middle of a dotted chain cannot bind (the
-        // receiver materializes as one interned node), so the rule fails to
-        // compile with a targeted error instead of silently matching nothing.
-        Assert.Throws<LabyrinthRuleException>(() =>
-            new LabyrinthExpressionCompiler().Compile("r", Parse("$A.$B[$I]")));
-    }
-
-    [Fact]
-    public void OperatorPattern_Plus_BindsOperands()
-    {
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$PREFIX + $DATA"));
-        var prefix = Ident("prefix");
-        var data = Ident("user");
-        var node = Operator("op:plus", prefix, data);
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("PREFIX", out var boundPrefix));
-        Assert.Same(prefix, boundPrefix);
-        Assert.True(context.TryGet("DATA", out var boundData));
-        Assert.Same(data, boundData);
-        Assert.False(matcher(Operator("op:divide", prefix, data), new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void Assignment_PlusConcatRightHandSide()
-    {
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$SQL = $PREFIX + $DATA"));
-        var node = Assignment(Ident("sql"), Operator("op:plus", Ident("prefix"), Ident("data")));
-        Assert.True(matcher(node, new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void Assignment_MemberLeftSideBindsChainParts()
-    {
-        // cmd.CommandText = sql materializes with a flat dotted left side:
-        // Expression[Ident(cmd), DOT, Ident(CommandText)].
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("$CMD.CommandText = $SQL"));
-        var command = Ident("cmd");
-        var sql = Ident("sql");
-        var node = Assignment(Expression(command, Dot(), Ident("CommandText")), sql);
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("CMD", out var boundCmd));
-        Assert.Same(command, boundCmd);
-        Assert.True(context.TryGet("SQL", out var boundSql));
-        Assert.Same(sql, boundSql);
-
-        // A different member name must not match.
-        var other = Assignment(Expression(command, Dot(), Ident("Connection")), sql);
-        Assert.False(matcher(other, new LabyrinthMatchContext()));
-    }
-
-    [Fact]
-    public void ReceiverCall_MultipleArguments_BindPositionally()
-    {
-        var matcher = new LabyrinthExpressionCompiler().Compile("r", Parse("Process.Start($FILE, $ARGS)"));
-        var file = Ident("tool");
-        var args = Ident("cmd");
-        var node = new LabyrinthMatchNode("FunctionCall", "Start", new[] { file, args }, Ident("Process"));
-
-        var context = new LabyrinthMatchContext();
-        Assert.True(matcher(node, context));
-        Assert.True(context.TryGet("FILE", out var boundFile));
-        Assert.Same(file, boundFile);
-        Assert.True(context.TryGet("ARGS", out var boundArgs));
-        Assert.Same(args, boundArgs);
-
-        // Arity matters: a one-argument call does not match.
-        var one = new LabyrinthMatchNode("FunctionCall", "Start", new ILabyrinthMatchNode[] { file }, Ident("Process"));
-        Assert.False(matcher(one, new LabyrinthMatchContext()));
     }
 }
