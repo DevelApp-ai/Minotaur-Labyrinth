@@ -101,9 +101,29 @@ public static class ScanHost
         return match;
     }
 
-    /// <summary>The downloaded grammar file for a target grammar.</summary>
-    public static string GrammarFilePath(string grammarsRoot, LabyrinthTargetGrammar target) =>
-        Path.Combine(grammarsRoot, "targets", target.Directory.Replace('/', Path.DirectorySeparatorChar), target.MainFile);
+    /// <summary>The grammar file for a target grammar, in either grammar-root layout.
+    /// <para>
+    /// Both Labyrinth grammar-root layouts are resolved:
+    /// the build-output download layout ("<c>Grammars/targets/&lt;dir&gt;/&lt;file&gt;</c>",
+    /// populated by the <c>DownloadLabyrinthGrammars</c> target) and the
+    /// Minotaur-Grammars checkout layout ("<c>&lt;dir&gt;/&lt;file&gt;</c>", used by the
+    /// article-lane harnesses, which point <c>MINOTAUR_GRAMMARS_DIR</c> at a
+    /// working copy). When the grammar exists in neither, the canonical
+    /// download-layout path is returned so callers report a consistent
+    /// "not found" location.
+    /// </para></summary>
+    public static string GrammarFilePath(string grammarsRoot, LabyrinthTargetGrammar target)
+    {
+        var relative = target.Directory.Replace('/', Path.DirectorySeparatorChar);
+        var downloaded = Path.Combine(grammarsRoot, "targets", relative, target.MainFile);
+        if (File.Exists(downloaded))
+        {
+            return downloaded;
+        }
+
+        var checkedOut = Path.Combine(grammarsRoot, relative, target.MainFile);
+        return File.Exists(checkedOut) ? checkedOut : downloaded;
+    }
 
     /// <summary>
     /// Parses one source file with the target grammar and builds the data-flow
@@ -121,8 +141,8 @@ public static class ScanHost
     /// safe derefs).</item>
     /// <item><c>a[i]</c> ⇒ <c>IndexAccess</c> with <c>Receiver</c> = the array
     /// expression node and the index expressions as arguments.</item>
-    /// <item><c>x + y</c>, <c>x / y</c>, <c>x % y</c>, <c>x as T</c>, <c>x ?? y</c> ⇒
-    /// <c>FunctionCall</c> Name=<c>op:plus</c>/<c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/
+    /// <item><c>x / y</c>, <c>x % y</c>, <c>x as T</c>, <c>x ?? y</c> ⇒
+    /// <c>FunctionCall</c> Name=<c>op:divide</c>/<c>op:modulo</c>/<c>op:as</c>/
     /// <c>op:coalesce</c> with the two operands as arguments, folded
     /// left-associatively.</item>
     /// </list>
@@ -287,8 +307,13 @@ public static class ScanHost
 
     private static bool IsSkippable(StepToken token)
     {
+        if (string.IsNullOrWhiteSpace(token.Value))
+        {
+            return true;
+        }
+
         var type = token.Type.ToUpperInvariant();
-        return type.Contains("WS") || type.Contains("COMMENT");
+        return type.Contains("WS") || type.Contains("WHITESPACE") || type.Contains("COMMENT");
     }
 
     private static bool IsIdent(StepToken token)
@@ -310,20 +335,15 @@ public static class ScanHost
 
     /// <summary>
     /// Recognizes the v2 binary operators at token position <paramref name="i"/>
-    /// (value-based, so every target grammar lexes the same): <c>+</c>,
-    /// <c>/</c>, <c>%</c>, <c>as</c>, and <c>??</c> (as one token or as two <c>?</c>).
+    /// (value-based, so every target grammar lexes the same): <c>/</c>,
+    /// <c>%</c>, <c>as</c>, and <c>??</c> (as one token or as two <c>?</c>).
     /// </summary>
     private static bool BinaryOperatorAt(List<StepToken> tokens, int i, out string opName, out int width)
     {
         opName = string.Empty;
         width = 0;
         var value = tokens[i].Value;
-        if (value == "+")
-        {
-            opName = "op:plus";
-            width = 1;
-        }
-        else if (value == "/")
+        if (value == "/")
         {
             opName = "op:divide";
             width = 1;
@@ -343,6 +363,11 @@ public static class ScanHost
             opName = "op:coalesce";
             width = 1;
         }
+        else if (value == "+")
+        {
+            opName = "op:concat";
+            width = 1;
+        }
         else if (value == "?" && i + 1 < tokens.Count && tokens[i + 1].Value == "?")
         {
             opName = "op:coalesce";
@@ -359,10 +384,8 @@ public static class ScanHost
     /// <summary>
     /// Folds v2 binary operators onto a materialized primary: for each
     /// operator token, parses the right-hand operand and wraps the pair in an
-    /// op: node (<c>op:plus</c>, <c>op:divide</c>, <c>op:modulo</c>,
-    /// <c>op:as</c>, <c>op:coalesce</c>), left-associatively. Called for every
-    /// materialized primary, including literals, so <c>"pre" + $DATA</c>
-    /// folds too.
+    /// op: node (<c>op:divide</c>, <c>op:modulo</c>, <c>op:as</c>,
+    /// <c>op:coalesce</c>, <c>op:concat</c>), left-associatively.
     /// </summary>
     private static ILabyrinthMatchNode WithBinaryOperatorTail(
         ILabyrinthMatchNode lhs, List<StepToken> tokens, ref int i, string source, string filePath,
@@ -378,7 +401,7 @@ public static class ScanHost
             // right-leaning tree the pattern compiler does not match.
             var operandStops = new HashSet<string>(stops, StringComparer.Ordinal)
             {
-                ";", ",", ")", "]", "+", "/", "%", "as", "?", "??"
+                ";", ",", ")", "]", "/", "%", "as", "?", "??", "+"
             };
             var rhsList = ParseExpr(tokens, ref i, source, filePath, intern, all, operandStops);
             var rhs = rhsList.Count switch
@@ -415,24 +438,115 @@ public static class ScanHost
         IReadOnlyList<string> parts, string source, string filePath,
         Dictionary<string, SourceMatchNode> intern, List<SourceMatchNode> all, int position)
     {
-        if (parts.Count == 1)
-        {
-            return Intern(parts, source, filePath, intern, all, position);
-        }
+        // Member-chain LHS (el.innerHTML = ...) interns to a single dot-joined
+        // identifier node ("el.innerHTML"), matching the pattern side's
+        // member-chain LHS (EqualName / TryBindMemberRoot) (Minotaur#278).
+        return Intern(parts, source, filePath, intern, all, position);
+    }
 
-        var sequence = new List<ILabyrinthMatchNode>();
-        for (var k = 0; k < parts.Count; k++)
+    /// <summary>Parses a comma-separated argument list up to and including the
+    /// closing token (")" or "]"), returning one node per argument.</summary>
+    private static List<ILabyrinthMatchNode> ParseArgList(
+        List<StepToken> tokens, ref int i, string source, string filePath,
+        Dictionary<string, SourceMatchNode> intern, List<SourceMatchNode> all, int position, string close)
+    {
+        var args = new List<ILabyrinthMatchNode>();
+        var argStops = new HashSet<string>(StringComparer.Ordinal) { ",", close };
+        while (i < tokens.Count && tokens[i].Value != close)
         {
-            sequence.Add(Intern(new[] { parts[k] }, source, filePath, intern, all, position));
-            if (k < parts.Count - 1)
+            if (tokens[i].Value == ",")
             {
-                var dot = new SourceMatchNode("DOT", ".", Array.Empty<ILabyrinthMatchNode>(), filePath, position, source);
-                all.Add(dot);
-                sequence.Add(dot);
+                i++;
+                continue;
             }
+
+            var before = i;
+            var arg = ParseExpr(tokens, ref i, source, filePath, intern, all, argStops);
+            if (i == before)
+            {
+                i++;
+            }
+
+            args.Add(arg.Count == 1
+                ? arg[0]
+                : new SourceMatchNode("Expression", null, arg, filePath, position, source));
         }
 
-        return new SourceMatchNode("Expression", null, sequence, filePath, position, source);
+        if (i < tokens.Count)
+        {
+            i++; // consume the closing token
+        }
+
+        return args;
+    }
+
+    /// <summary>
+    /// Speculatively parses an object literal <c>{ "key": value, ... }</c> at token
+    /// position <paramref name="i"/> (which must point at the opening <c>{</c>).
+    /// The braced content must be a comma-separated list of <c>key: value</c> pairs
+    /// whose keys are string literals or bare words; anything else (a class, method,
+    /// or initializer block) rewinds <paramref name="i"/> and returns false, so
+    /// blocks keep materializing as plain literal tokens exactly as before
+    /// (Minotaur#278 item 1).
+    /// </summary>
+    private static bool TryParseObjectLiteral(
+        List<StepToken> tokens, ref int i, string source, string filePath,
+        Dictionary<string, SourceMatchNode> intern, List<SourceMatchNode> all,
+        out SourceMatchNode obj)
+    {
+        obj = null!;
+        var startI = i;
+        var allCount = all.Count;
+        var objPos = tokens[i].StartPosition;
+        i++;
+        var props = new List<ILabyrinthMatchNode>();
+        var pairStops = new HashSet<string>(StringComparer.Ordinal) { ",", "}" };
+        while (i < tokens.Count && tokens[i].Value != "}")
+        {
+            if (tokens[i].Value == ",")
+            {
+                i++;
+                continue;
+            }
+
+            var keyTok = tokens[i];
+            var isStringKey = keyTok.Type.ToUpperInvariant().Contains("STRING");
+            if ((!isStringKey && !IsIdentLike(keyTok)) || i + 1 >= tokens.Count || tokens[i + 1].Value != ":")
+            {
+                i = startI;
+                all.RemoveRange(allCount, all.Count - allCount);
+                return false;
+            }
+
+            i += 2; // consume key and ':'
+            var v = ParseExpr(tokens, ref i, source, filePath, intern, all, pairStops);
+            if (v.Count == 0)
+            {
+                i = startI;
+                all.RemoveRange(allCount, all.Count - allCount);
+                return false;
+            }
+
+            var valueArgs = v.Count == 1
+                ? new ILabyrinthMatchNode[] { v[0] }
+                : new ILabyrinthMatchNode[] { new SourceMatchNode("Expression", null, v, filePath, keyTok.StartPosition, source) };
+            var key = isStringKey ? keyTok.Value.Trim('"') : keyTok.Value;
+            var prop = new SourceMatchNode("Property", key, valueArgs, filePath, keyTok.StartPosition, source);
+            all.Add(prop);
+            props.Add(prop);
+        }
+
+        if (props.Count == 0 || i >= tokens.Count || tokens[i].Value != "}")
+        {
+            i = startI;
+            all.RemoveRange(allCount, all.Count - allCount);
+            return false;
+        }
+
+        i++; // consume }
+        obj = new SourceMatchNode("ObjectLiteral", null, props, filePath, objPos, source);
+        all.Add(obj);
+        return true;
     }
 
     private static List<ILabyrinthMatchNode> ParseExpr(
@@ -448,11 +562,136 @@ public static class ScanHost
                 break;
             }
 
+            if (token.Value == "unsafe" && i + 1 < tokens.Count && tokens[i + 1].Value == "{")
+            {
+                // unsafe { ... } materializes as a Block node named "unsafe"
+                // with the inner statements as Arguments (Minotaur#278 blocks).
+                var blockPos = token.StartPosition;
+                i += 2; // unsafe {
+                var inner = new List<ILabyrinthMatchNode>();
+                var blockStops = new HashSet<string>(StringComparer.Ordinal) { "}" };
+                while (i < tokens.Count && tokens[i].Value != "}")
+                {
+                    var before = i;
+                    var stmts = ParseExpr(tokens, ref i, source, filePath, intern, all, blockStops);
+                    if (i == before)
+                    {
+                        i++;
+                    }
+
+                    inner.AddRange(stmts);
+                }
+
+                if (i < tokens.Count)
+                {
+                    i++; // consume }
+                }
+
+                var block = new SourceMatchNode("Block", "unsafe", inner, filePath, blockPos, source);
+                all.Add(block);
+                result.Add(WithBinaryOperatorTail(block, tokens, ref i, source, filePath, intern, all, stops, blockPos));
+                continue;
+            }
+
+            if (token.Value.Length > 2 && token.Value.StartsWith("<") && token.Value.EndsWith(">") && !token.Value.StartsWith("</"))
+            {
+                // <name>content</name> materializes as an XmlElement node
+                // (Name = tag, Arguments = content nodes) (Minotaur#278 xml).
+                var elemPos = token.StartPosition;
+                var tagName = token.Value.Substring(1, token.Value.Length - 2);
+                var closeValue = "</" + tagName + ">";
+                i++;
+                var content = new List<ILabyrinthMatchNode>();
+                var elemStops = new HashSet<string>(StringComparer.Ordinal) { closeValue };
+                while (i < tokens.Count && tokens[i].Value != closeValue)
+                {
+                    var before = i;
+                    var c = ParseExpr(tokens, ref i, source, filePath, intern, all, elemStops);
+                    if (i == before)
+                    {
+                        i++;
+                    }
+
+                    content.AddRange(c);
+                }
+
+                if (i < tokens.Count)
+                {
+                    i++; // consume the close tag
+                }
+
+                var elem = new SourceMatchNode("XmlElement", tagName, content, filePath, elemPos, source);
+                all.Add(elem);
+                result.Add(WithBinaryOperatorTail(elem, tokens, ref i, source, filePath, intern, all, stops, elemPos));
+                continue;
+            }
+
+            if (token.Value == "{" && TryParseObjectLiteral(tokens, ref i, source, filePath, intern, all, out var objNode))
+            {
+                // Object literal { "key": value, ... } materializes as an
+                // ObjectLiteral node whose Arguments are Property nodes
+                // (Name = key text, Arguments[0] = value) (Minotaur#278 item 1).
+                result.Add(WithBinaryOperatorTail(objNode, tokens, ref i, source, filePath, intern, all, stops, objNode.Position));
+                continue;
+            }
+
+            if (token.Value == "new" && i + 1 < tokens.Count && IsIdentLike(tokens[i + 1]))
+            {
+                // new Type(args) materializes as a NewExpression node; a following
+                // .method(args) postfix nests onto it, so
+                // new BinaryFormatter().Deserialize(s) -> Deserialize(NewExpr).
+                var newPos = token.StartPosition;
+                i++;
+                var typeParts = new List<string> { tokens[i].Value };
+                i++;
+                while (i + 1 < tokens.Count && (tokens[i].Value == "." || tokens[i].Value == "::") && IsIdentLike(tokens[i + 1]))
+                {
+                    typeParts.Add(tokens[i + 1].Value);
+                    i += 2;
+                }
+
+                var ctorArgs = new List<ILabyrinthMatchNode>();
+                if (i < tokens.Count && tokens[i].Value == "(")
+                {
+                    i++;
+                    ctorArgs = ParseArgList(tokens, ref i, source, filePath, intern, all, newPos, ")");
+                }
+
+                var newNode = new SourceMatchNode("NewExpression", string.Join(".", typeParts), ctorArgs, filePath, newPos, source);
+                all.Add(newNode);
+                ILabyrinthMatchNode currentNew = newNode;
+                while (i + 1 < tokens.Count && IsIdentLike(tokens[i + 1]) &&
+                       (tokens[i].Value == "." || tokens[i].Value == "?." ||
+                        (tokens[i].Value == "?" && tokens[i + 1].Value == ".")))
+                {
+                    var chainNullConditional = tokens[i].Value != ".";
+                    i += tokens[i].Value == "?" ? 2 : 1;
+                    var chainName = tokens[i].Value;
+                    i++;
+                    if (i >= tokens.Count || tokens[i].Value != "(")
+                    {
+                        break;
+                    }
+
+                    i++;
+                    var chainArgs = ParseArgList(tokens, ref i, source, filePath, intern, all, newPos, ")");
+                    var chainReceiver = currentNew;
+                    currentNew = new SourceMatchNode("FunctionCall", chainName, chainArgs, filePath, newPos, source, chainReceiver, chainNullConditional);
+                    all.Add((SourceMatchNode)currentNew);
+                }
+
+                result.Add(WithBinaryOperatorTail(currentNew, tokens, ref i, source, filePath, intern, all, stops, newPos));
+                continue;
+            }
+
             if (!IsIdent(token))
             {
                 var literal = new SourceMatchNode(token.Type, token.Value, Array.Empty<ILabyrinthMatchNode>(), filePath, token.StartPosition, source);
                 all.Add(literal);
                 i++;
+                // Literals are operator-chain heads too ("SELECT " + user ->
+                // op:concat), not just identifiers (Minotaur#278 item 7). The
+                // tail starts at the token AFTER the literal (i was advanced).
                 result.Add(WithBinaryOperatorTail(literal, tokens, ref i, source, filePath, intern, all, stops, token.StartPosition));
                 continue;
             }
@@ -466,7 +705,7 @@ public static class ScanHost
             // marker distinguishes safe derefs (v2).
             while (i < tokens.Count)
             {
-                if (tokens[i].Value == "." && i + 1 < tokens.Count && IsIdentLike(tokens[i + 1]))
+                if ((tokens[i].Value == "." || tokens[i].Value == "::") && i + 1 < tokens.Count && IsIdentLike(tokens[i + 1]))
                 {
                     parts.Add(tokens[i + 1].Value);
                     i += 2;
@@ -493,32 +732,7 @@ public static class ScanHost
             if (i < tokens.Count && tokens[i].Value == "(")
             {
                 i++;
-                var callArgs = new List<ILabyrinthMatchNode>();
-                var argStops = new HashSet<string>(StringComparer.Ordinal) { ",", ")" };
-                while (i < tokens.Count && tokens[i].Value != ")")
-                {
-                    if (tokens[i].Value == ",")
-                    {
-                        i++;
-                        continue;
-                    }
-
-                    var before = i;
-                    var arg = ParseExpr(tokens, ref i, source, filePath, intern, all, argStops);
-                    if (i == before)
-                    {
-                        i++;
-                    }
-
-                    callArgs.Add(arg.Count == 1
-                        ? arg[0]
-                        : new SourceMatchNode("Expression", null, arg, filePath, startPos, source));
-                }
-
-                if (i < tokens.Count)
-                {
-                    i++;
-                }
+                var callArgs = ParseArgList(tokens, ref i, source, filePath, intern, all, startPos, ")");
 
                 // v2: split receiver from method name; bare calls keep the
                 // receiver-free FunctionCall of v1.
@@ -537,7 +751,32 @@ public static class ScanHost
 
                 var call = new SourceMatchNode("FunctionCall", callName, callArgs, filePath, startPos, source, receiver, nullConditional);
                 all.Add(call);
-                result.Add(WithBinaryOperatorTail(call, tokens, ref i, source, filePath, intern, all, stops, startPos));
+
+                // Postfix chain (Minotaur#278 item 5): a call followed by
+                // .name(args) nests as a new call whose Receiver is the previous
+                // node, so r.URL.Query().Get(x) materializes Get(Query(r.URL)).
+                ILabyrinthMatchNode current = call;
+                while (i + 1 < tokens.Count && IsIdentLike(tokens[i + 1]) &&
+                       (tokens[i].Value == "." || tokens[i].Value == "?." ||
+                        (tokens[i].Value == "?" && tokens[i + 1].Value == ".")))
+                {
+                    var chainNullConditional = tokens[i].Value != ".";
+                    i += tokens[i].Value == "?" ? 2 : 1;
+                    var chainName = tokens[i].Value;
+                    i++;
+                    if (i >= tokens.Count || tokens[i].Value != "(")
+                    {
+                        break; // property access after a call: leave to the outer loop
+                    }
+
+                    i++;
+                    var chainArgs = ParseArgList(tokens, ref i, source, filePath, intern, all, startPos, ")");
+                    var chainReceiver = current;
+                    current = new SourceMatchNode("FunctionCall", chainName, chainArgs, filePath, startPos, source, chainReceiver, chainNullConditional);
+                    all.Add((SourceMatchNode)current);
+                }
+
+                result.Add(WithBinaryOperatorTail(current, tokens, ref i, source, filePath, intern, all, stops, startPos));
             }
             else if (i < tokens.Count && IsIndexOpen(tokens, i))
             {
