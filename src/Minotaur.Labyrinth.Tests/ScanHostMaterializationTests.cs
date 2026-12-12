@@ -20,6 +20,7 @@ public sealed class ScanHostMaterializationTests
         <WS> ::= /[ \t\r\n]+/ => { skip(); }
         <IDENTIFIER> ::= /[a-zA-Z_][a-zA-Z0-9_]*/
         <NUMBER> ::= /[0-9]+/
+        <STRING> ::= /\"[^\"]*\"/
         <LPAREN> ::= "("
         <RPAREN> ::= ")"
         <COMMA> ::= ","
@@ -32,9 +33,17 @@ public sealed class ScanHostMaterializationTests
         <RBRACKET> ::= "]"
         <COALESCE> ::= "??"
         <QMARK> ::= "?"
+        <NEW> ::= "new"
+        <PLUS> ::= "+"
+        <UNSAFE> ::= "unsafe"
+        <TAG> ::= /<\/?[a-zA-Z][a-zA-Z0-9]*>/
+        <LBRACE> ::= "{"
+        <RBRACE> ::= "}"
+        <COLON> ::= ":"
+        <COLON2> ::= "::"
 
         <program> ::= <statement> ;
-        <statement> ::= IDENTIFIER | NUMBER | LPAREN | RPAREN | COMMA | SEMICOLON | EQUALS | DOT | SLASH | PERCENT | LBRACKET | RBRACKET | COALESCE | QMARK ;
+        <statement> ::= IDENTIFIER | NUMBER | STRING | LPAREN | RPAREN | COMMA | SEMICOLON | EQUALS | DOT | SLASH | PERCENT | LBRACKET | RBRACKET | COALESCE | QMARK | NEW | COLON2 | PLUS | LBRACE | RBRACE | COLON | UNSAFE | TAG ;
         """;
 
     private static (LabyrinthDataFlowGraph Graph, IReadOnlyList<ILabyrinthMatchNode> Nodes) Build(
@@ -132,6 +141,94 @@ public sealed class ScanHostMaterializationTests
         Assert.Equal("op:as", rhs.Name);
         Assert.Equal("value", rhs.Arguments[0].Name);
         Assert.Equal("Thing", rhs.Arguments[1].Name);
+    }
+
+    [Fact]
+    public void ChainedCalls_MaterializeNestedReceiver()
+    {
+        // Minotaur#278 item 5: r.URL.Query().Get(name) -> Get(Query("r.URL")).
+        var (_, nodes) = Build("r.URL.Query().Get(name);");
+
+        var get = (ILabyrinthMatchNode)Find(nodes, "FunctionCall", "Get");
+        Assert.Single(get.Arguments);
+        Assert.Equal("name", get.Arguments[0].Name);
+
+        var query = get.Receiver!;
+        Assert.Equal("FunctionCall", query.NodeType);
+        Assert.Equal("Query", query.Name);
+        Assert.Empty(query.Arguments);
+        Assert.Equal("r.URL", query.Receiver!.Name);
+    }
+
+    [Fact]
+    public void NewExpression_MaterializesWithCtorArgsAndPostfixCall()
+    {
+        // Minotaur#278 item 4: new ObjectInputStream(in).readObject() ->
+        // readObject(NewExpression "ObjectInputStream" [in]).
+        var (_, nodes) = Build("new ObjectInputStream(in).readObject();");
+
+        var call = (ILabyrinthMatchNode)Find(nodes, "FunctionCall", "readObject");
+        var newExpr = call.Receiver!;
+        Assert.Equal("NewExpression", newExpr.NodeType);
+        Assert.Equal("ObjectInputStream", newExpr.Name);
+        Assert.Single(newExpr.Arguments);
+        Assert.Equal("in", newExpr.Arguments[0].Name);
+    }
+
+    [Fact]
+    public void ColonColonPath_MaterializesAsMemberCall()
+    {
+        // std::env::args() -> call args() with interned receiver "std.env".
+        var (_, nodes) = Build("std::env::args();");
+
+        var call = (ILabyrinthMatchNode)Find(nodes, "FunctionCall", "args");
+        Assert.Equal("std.env", call.Receiver!.Name);
+    }
+
+    [Fact]
+    public void Concat_MaterializesAsOpConcat()
+    {
+        var (_, nodes) = Build("q = prefix + user;");
+
+        var op = (ILabyrinthMatchNode)Find(nodes, "FunctionCall", "op:concat");
+        Assert.Equal(2, op.Arguments.Count);
+        Assert.Equal("prefix", op.Arguments[0].Name);
+        Assert.Equal("user", op.Arguments[1].Name);
+
+        var assignment = (ILabyrinthMatchNode)Find(nodes, "Assignment", null);
+        Assert.Equal("op:concat", assignment.Arguments[1].Name);
+    }
+
+    [Fact]
+    public void ObjectLiteral_MaterializesProperties()
+    {
+        var (_, nodes) = Build("{ \"api_key\": \"hunter2\", \"user\": \"bob\" }");
+
+        var obj = (ILabyrinthMatchNode)Find(nodes, "ObjectLiteral", null);
+        Assert.Equal(2, obj.Arguments.Count);
+        var first = obj.Arguments[0];
+        Assert.Equal("Property", first.NodeType);
+        Assert.Equal("api_key", first.Name);
+        Assert.Single(first.Arguments);
+    }
+
+    [Fact]
+    public void UnsafeBlock_MaterializesBlockNode()
+    {
+        var (_, nodes) = Build("unsafe { x = 1; }");
+
+        var block = (ILabyrinthMatchNode)Find(nodes, "Block", "unsafe");
+        Assert.NotEmpty(block.Arguments);
+    }
+
+    [Fact]
+    public void XmlElement_MaterializesTagAndContent()
+    {
+        var (_, nodes) = Build("<password>hunter2</password>");
+
+        var elem = (ILabyrinthMatchNode)Find(nodes, "XmlElement", "password");
+        Assert.Single(elem.Arguments);
+        Assert.Equal("hunter2", elem.Arguments[0].Name);
     }
 
     [Fact]
