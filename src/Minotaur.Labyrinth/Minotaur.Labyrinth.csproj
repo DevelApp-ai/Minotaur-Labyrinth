@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <Description>Minotaur-Labyrinth SAST engine: Semgrep-style YAML rule schema, pattern compiler (DevelApp.StepLexer/StepParser pipeline), taint/search analysis engine, console + SARIF reporting, and the binary rule pack format (.labyrinthpack, gzip + grammar-hash staleness guard) for shipping rule sets as update packages. Hosted in DevelApp-ai/Minotaur-Labyrinth.</Description>
     <PackageId>develapp.labyrinth</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>DevelApp.ai ApS</Authors>
     <Company>DevelApp.ai ApS</Company>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
