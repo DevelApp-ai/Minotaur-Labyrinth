@@ -33,6 +33,28 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - run: dotnet build minotaur/src/Minotaur.Cli/Minotaur.Cli.csproj --configuration Release
-      - run: dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests
+      - name: Run corpus (per-case JSON report)
+        run: dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests --json corpus-report.json
+
+      - name: Per-case results in step summary
+        if: always()
+        run: |
+          if [ -f corpus-report.json ]; then
+            {
+              echo "## Corpus per-case results ($(jq -r '"\(.failures) of \(.cases) cases failing"' corpus-report.json))"
+              echo ""
+              echo "| Case | Status | Ms | Error |"
+              echo "|---|---|---|---|"
+              jq -r '.results[] | "| \(.Case) | \(.Status) | \(.DurationMs | floor) | \((.Error // "") | gsub("[|\r\n]"; " ")) |"' corpus-report.json
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload corpus report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-report
+          path: corpus-report.json
+          if-no-files-found: ignore
 
 # Signal re-triggered after Minotaur #279/#280/#281 merged (tracker #9).
