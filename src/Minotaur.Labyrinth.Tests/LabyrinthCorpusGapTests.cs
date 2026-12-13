@@ -107,7 +107,7 @@ public sealed class LabyrinthCorpusGapTests
                 .Select(x => new LabyrinthPatternEntry { Pattern = x }).ToList(),
         });
 
-        var vulnerable = "import pickle\nfrom flask import request\n\ndef upload():\n    return pickle.loads(request.args[\"payload\"])\n";
+        var vulnerable = "# CWE-502 insecure deserialization: pickle.loads on request data\nimport pickle\nfrom flask import request\n\ndef upload():\n    return pickle.loads(request.args[\"payload\"])\n";
         var graph = ScanHost.BuildGraph(vulnerable, "vulnerable.py", grammarContent, grammarName, out var nodes);
         _output.WriteLine("nodes: " + Dump(nodes));
         var findings = ScanHost.RunRules(ruleSet, grammarContent, grammarName, graph, nodes, "vulnerable.py");
@@ -116,7 +116,7 @@ public sealed class LabyrinthCorpusGapTests
             "no finding at line 6; findings: "
                 + string.Join(", ", findings.Select(f => f.Sink is ILabyrinthFindingLocation l ? $"{f.RuleId}@{l.StartLine}" : f.RuleId)));
 
-        var safe = "import json\nfrom flask import request\n\ndef upload():\n    return json.loads(request.data)\n";
+        var safe = "# CWE-502 safe variant: JSON instead of pickle\nimport json\nfrom flask import request\n\ndef upload():\n    return json.loads(request.data)\n";
         var safeGraph = ScanHost.BuildGraph(safe, "safe.py", grammarContent, grammarName, out var safeNodes);
         Assert.Empty(ScanHost.RunRules(ruleSet, grammarContent, grammarName, safeGraph, safeNodes, "safe.py"));
     }
