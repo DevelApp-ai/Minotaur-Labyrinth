@@ -42,6 +42,12 @@ rules:
       - pattern: "$CMD = $FMT % $DATA"
         from: $DATA
         to: $CMD
+    sanitizers:
+      # Argument-list invocation is safe (exec without a shell); the list
+      # literal materializes the source inside the call's argument wrapper,
+      # and the 0.1.1 structural DFG edges flow it into the run call node,
+      # which the sink shape otherwise matches (safe-file false positive).
+      - pattern: "subprocess.run([$X, ...])"
   - id: python-pickle-deserialization
     severity: ERROR
     message: "pickle.loads on untrusted request data can execute arbitrary code; use a safe format like JSON."
