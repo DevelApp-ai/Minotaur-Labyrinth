@@ -9,7 +9,8 @@ name: run-corpus
 # multi-arg comma split = #279, plus object literals, `new`, chained calls,
 # keyword args, `::` paths, blocks, xml content). Becomes a REQUIRED check once
 # the #278 shapes land and the corpus is green (tracked in #3 / #5, tracker #9).
-# Advisory until then.
+# Corpus green since develapp.labyrinth 0.1.1 (Minotaur-Labyrinth#30 + Minotaur-Grammars#317;
+# Minotaur pin bump Minotaur#318): this check is now REQUIRED as planned.
 #
 # Minotaur main consumes the private `develapp.labyrinth` package (Minotaur#314),
 # so the checked-out Minotaur.Cli restores through the org GitHub Packages feed:
@@ -25,7 +26,6 @@ jobs:
   engine-run:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     permissions:
       contents: read
       packages: read
