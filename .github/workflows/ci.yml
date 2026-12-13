@@ -28,7 +28,22 @@ jobs:
         run: dotnet build Minotaur-Labyrinth.sln -c Release --no-restore -p:TreatWarningsAsErrors=true
 
       - name: Test
-        run: dotnet test src/Minotaur.Labyrinth.Tests/Minotaur.Labyrinth.Tests.csproj -c Debug --no-build
+        run: |
+          set -o pipefail
+          dotnet test src/Minotaur.Labyrinth.Tests/Minotaur.Labyrinth.Tests.csproj -c Debug --no-build 2>&1 | tee test-output.log
+
+      - name: Annotate test failures (readable without log access)
+        if: failure()
+        run: |
+          if [ -f test-output.log ]; then
+            awk '
+              /^  Failed / { name = $2; msg = ""; next }
+              name != "" && /^  Error Message:/ { inmsg = 1; next }
+              inmsg && /^  Stack Trace:/ { gsub(/:/, "%3A", msg); gsub(/\|/, "%7C", msg); printf "::error title=%s::%s\n", name, substr(msg, 1, 500); name = ""; inmsg = 0; next }
+              inmsg { msg = msg " " $0 }
+            ' test-output.log | head -40
+            grep -E '^  Failed ' test-output.log | head -40 | sed 's/^  Failed /::error title=failed-test::Failed /'
+          fi
 
       - name: Format check
         run: dotnet format Minotaur-Labyrinth.sln --verify-no-changes
