@@ -9,7 +9,16 @@ name: run-corpus
 # multi-arg comma split = #279, plus object literals, `new`, chained calls,
 # keyword args, `::` paths, blocks, xml content). Becomes a REQUIRED check once
 # the #278 shapes land and the corpus is green (tracked in #3 / #5, tracker #9).
-# Advisory until then.
+#
+# Corpus green since develapp.labyrinth 0.1.1 (Minotaur-Labyrinth #30 +
+# Minotaur-Grammars #317; the two 0.1.1 regressions repaired rule-side in #34;
+# Minotaur pin bump Minotaur#318): this check is now REQUIRED as planned.
+#
+# The verify-corpus stderr carries the per-case detail (which findings were
+# produced for a failing expectation, and which findings a safe file produced);
+# the JSON report only records the generic "expected findings not produced".
+# Both are surfaced as annotations so the failure mode of every case is
+# readable without log access.
 #
 # The verify-corpus stderr carries the per-case detail (which findings were
 # produced for a failing expectation, and which findings a safe file produced);
@@ -31,7 +40,6 @@ jobs:
   engine-run:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     permissions:
       contents: read
       packages: read
