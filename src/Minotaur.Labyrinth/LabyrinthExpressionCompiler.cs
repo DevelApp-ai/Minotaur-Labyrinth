@@ -969,7 +969,9 @@ public sealed class LabyrinthExpressionCompiler
     }
 
     /// <summary>Recognizes <c>&lt;name&gt;$V&lt;/name&gt;</c>: an open tag, content
-    /// nodes, and the matching close tag.</summary>
+    /// nodes, and the matching close tag. Tags may arrive as whole-tag literals
+    /// or split into <c>&lt;</c> name <c>&gt;</c> tokens — both tilings are the
+    /// same element shape (Minotaur#278 xml).</summary>
     private static bool TrySplitXmlElement(IReadOnlyList<LabyrinthPatternNode> nodes, out (string Tag, IReadOnlyList<LabyrinthPatternNode> Content) shape)
     {
         shape = default;
@@ -978,20 +980,63 @@ public sealed class LabyrinthExpressionCompiler
             return false;
         }
 
-        var open = nodes[0].Value;
-        var close = nodes[^1].Value;
-        if (open.Length < 3 || close.Length < 4 || !open.StartsWith("<") || !open.EndsWith(">") || open.StartsWith("</"))
+        shape = default;
+        if (nodes.Count < 3)
         {
             return false;
         }
 
-        var tag = open.Substring(1, open.Length - 2);
-        if (close != "</" + tag + ">")
+        // Open tag: the whole-tag literal '<name>' (grammars with lx_open_tag
+        // rules) or the split reading '<' name '>' the exploratory tiling can
+        // also produce (Minotaur#278 xml).
+        string tag;
+        int contentStart;
+        var open = nodes[0];
+        if (open.Kind == LabyrinthPatternNodeKind.Literal && open.Value.Length >= 3
+            && open.Value.StartsWith("<") && open.Value.EndsWith(">") && !open.Value.StartsWith("</"))
+        {
+            tag = open.Value.Substring(1, open.Value.Length - 2);
+            contentStart = 1;
+        }
+        else if (open.Kind == LabyrinthPatternNodeKind.Literal && IsValue(open, "<")
+            && nodes.Count > 2 && IsIdentifierLiteral(nodes[1]) && IsValue(nodes[2], ">"))
+        {
+            tag = nodes[1].Value;
+            contentStart = 3;
+        }
+        else
         {
             return false;
         }
 
-        shape = (tag, nodes.Skip(1).Take(nodes.Count - 2).ToList());
+        // Close tag: the whole-tag literal '</name>' or the split reading
+        // '<' '/' name '>' — in any combination with the open-tag form above.
+        int contentEnd;
+        var close = nodes[^1];
+        if (close.Kind == LabyrinthPatternNodeKind.Literal && close.Value.Length >= 4
+            && close.Value.StartsWith("</") && close.Value.EndsWith(">")
+            && close.Value == "</" + tag + ">")
+        {
+            contentEnd = nodes.Count - 1;
+        }
+        else if (close.Kind == LabyrinthPatternNodeKind.Literal && IsValue(close, ">")
+            && nodes.Count >= contentStart + 4
+            && IsIdentifierLiteral(nodes[^2]) && IsValue(nodes[^3], "/") && IsValue(nodes[^4], "<")
+            && nodes[^2].Value == tag)
+        {
+            contentEnd = nodes.Count - 4;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (contentEnd < contentStart)
+        {
+            return false;
+        }
+
+        shape = (tag, nodes.Skip(contentStart).Take(contentEnd - contentStart).ToList());
         return true;
     }
 
