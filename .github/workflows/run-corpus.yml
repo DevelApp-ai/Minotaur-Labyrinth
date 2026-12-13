@@ -10,6 +10,10 @@ name: run-corpus
 # keyword args, `::` paths, blocks, xml content). Becomes a REQUIRED check once
 # the #278 shapes land and the corpus is green (tracked in #3 / #5, tracker #9).
 # Advisory until then.
+#
+# Minotaur main consumes the private `develapp.labyrinth` package (Minotaur#314),
+# so the checked-out Minotaur.Cli restores through the org GitHub Packages feed:
+# the job needs packages:read + NUGET_AUTH_TOKEN for the build to succeed.
 
 on:
   push:
@@ -22,6 +26,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NUGET_AUTH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -32,7 +41,16 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: "8.0.x"
-      - run: dotnet build minotaur/src/Minotaur.Cli/Minotaur.Cli.csproj --configuration Release
+      - name: Build Minotaur.Cli (org feed restore; NU1301 retry guard)
+        run: |
+          for attempt in 1 2 3; do
+            if dotnet build minotaur/src/Minotaur.Cli/Minotaur.Cli.csproj --configuration Release; then
+              exit 0
+            fi
+            echo "build/restore attempt ${attempt} failed (NU1301 feed flake guard), retrying in 15s..."
+            sleep 15
+          done
+          exit 1
       - name: Run corpus (per-case JSON report)
         run: dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests --json corpus-report.json
 
@@ -47,6 +65,13 @@ jobs:
               echo "|---|---|---|---|"
               jq -r '.results[] | "| \(.Case) | \(.Status) | \(.DurationMs | floor) | \((.Error // "") | gsub("[|\r\n]"; " ")) |"' corpus-report.json
             } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Annotate failing cases (readable without log access)
+        if: always()
+        run: |
+          if [ -f corpus-report.json ]; then
+            jq -r '.results[] | select(.Status == "fail") | "::error title=corpus-fail::\(.Case): \((.Error // "expected findings not produced") | gsub("[\r\n]"; " "))"' corpus-report.json
           fi
 
       - name: Upload corpus report
