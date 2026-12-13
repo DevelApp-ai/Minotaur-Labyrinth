@@ -9,9 +9,17 @@ rules:
     sinks:
       - pattern: 'Command::new("sh").arg("-c").arg($CMD)'
     propagators:
-      - pattern: "$CMD = $DATA"
-        from: $DATA
-        to: $CMD
+      # Metavariable names deliberately disjoint from the sink's $CMD
+      # (develapp.labyrinth 0.1.1): the structural DFG edges deliver the
+      # propagator-bound variable straight to the sink node, and a name
+      # collision with the sink's own $CMD binding (bound to the &cmd
+      # argument wrapper) makes sink unification fail on that first,
+      # shortest arrival - the later document-order arrival is then never
+      # re-evaluated (change-only fixed point). With disjoint names both
+      # arrivals unify and the finding fires.
+      - pattern: "$VAR = $VAL"
+        from: $VAL
+        to: $VAR
   - id: rust-unsafe-block
     severity: WARNING
     message: "unsafe block: verify the invariants of the unsafe code, or use a safe abstraction."

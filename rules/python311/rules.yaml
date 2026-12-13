@@ -32,7 +32,14 @@ rules:
       - pattern: "request.form[$DATA]"
       - pattern: "request.data"
     sinks:
-      - pattern: "subprocess.run($CMD, ...)"
+      # Sink narrowed from subprocess.run($CMD, ...): the argument-list
+      # invocation subprocess.run(["ping", ..., request.args[...]]) is safe
+      # (exec, no shell) but its call node still matches the broad shape once
+      # the 0.1.1 structural DFG edges flow the source into it (safe-file
+      # false positive). The actual vulnerability shape is the keyword-arg
+      # call; the pattern compiler supports member calls with args, and the
+      # safe variant has a single list argument so it cannot match.
+      - pattern: "subprocess.run($CMD, shell=True)"
       - pattern: "subprocess.call($CMD, ...)"
       - pattern: "os.system($CMD)"
     propagators:
