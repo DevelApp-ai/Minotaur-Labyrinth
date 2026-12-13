@@ -11,6 +11,12 @@ name: run-corpus
 # the #278 shapes land and the corpus is green (tracked in #3 / #5, tracker #9).
 # Advisory until then.
 #
+# The verify-corpus stderr carries the per-case detail (which findings were
+# produced for a failing expectation, and which findings a safe file produced);
+# the JSON report only records the generic "expected findings not produced".
+# Both are surfaced as annotations so the failure mode of every case is
+# readable without log access.
+#
 # Minotaur main consumes the private `develapp.labyrinth` package (Minotaur#314),
 # so the checked-out Minotaur.Cli restores through the org GitHub Packages feed:
 # the job needs packages:read + NUGET_AUTH_TOKEN for the build to succeed.
@@ -52,7 +58,9 @@ jobs:
           done
           exit 1
       - name: Run corpus (per-case JSON report)
-        run: dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests --json corpus-report.json
+        run: |
+          set -o pipefail
+          dotnet minotaur/src/Minotaur.Cli/bin/Release/net8.0/Minotaur.Cli.dll labyrinth verify-corpus --rules rules --tests tests --json corpus-report.json 2>&1 | tee corpus-full.log
 
       - name: Per-case results in step summary
         if: always()
@@ -72,6 +80,12 @@ jobs:
         run: |
           if [ -f corpus-report.json ]; then
             jq -r '.results[] | select(.Status == "fail") | "::error title=corpus-fail::\(.Case): \((.Error // "expected findings not produced") | gsub("[\r\n]"; " "))"' corpus-report.json
+          fi
+          if [ -f corpus-full.log ]; then
+            grep -E '(expected finding .* not produced|safe file produced findings|invalid rule pack|rule pack build failed)' corpus-full.log \
+              | head -20 \
+              | sed -e 's/%/%25/g' -e 's/\r//' \
+              | sed 's/^/::error title=corpus-detail::/'
           fi
 
       - name: Upload corpus report
