@@ -187,7 +187,7 @@ public static class ScanHost
             prev = node;
         }
 
-                // Structural data-flow edges (Minotaur#278 remaining taint gap): a
+        // Structural data-flow edges (Minotaur#278 remaining taint gap): a
         // value flows into the call, index access or operator node that
         // consumes it, so a source used directly as a sink argument
         // (pickle.loads(request.args[...])) reaches the sink node even though
@@ -212,7 +212,7 @@ public static class ScanHost
             }
         }
 
-nodes = all.Cast<ILabyrinthMatchNode>().ToList();
+        nodes = all.Cast<ILabyrinthMatchNode>().ToList();
         return graph;
     }
     /// <summary>
