@@ -187,9 +187,63 @@ public static class ScanHost
             prev = node;
         }
 
-        nodes = all.Cast<ILabyrinthMatchNode>().ToList();
+                // Structural data-flow edges (Minotaur#278 remaining taint gap): a
+        // value flows into the call, index access or operator node that
+        // consumes it, so a source used directly as a sink argument
+        // (pickle.loads(request.args[...])) reaches the sink node even though
+        // the sink starts EARLIER in document order and the ordered chain
+        // alone never leads there.
+        var registered = new HashSet<ILabyrinthMatchNode>();
+        foreach (var materialized in all)
+        {
+            registered.Add(materialized);
+        }
+
+        foreach (var node in all)
+        {
+            if (node.Receiver is { } receiver && !ReferenceEquals(receiver, node) && registered.Contains(receiver))
+            {
+                graph.Connect(receiver, node);
+            }
+
+            foreach (var argument in node.Arguments)
+            {
+                ConnectInto(graph, registered, argument, node);
+            }
+        }
+
+nodes = all.Cast<ILabyrinthMatchNode>().ToList();
         return graph;
     }
+    /// <summary>
+    /// Adds one structural edge from <paramref name="argument"/> into the
+    /// <paramref name="parent"/> node that consumes it. Multi-node arguments
+    /// materialize as an unnamed Expression wrapper that is itself not part
+    /// of the node list; in that case each wrapped part flows into the parent.
+    /// </summary>
+    private static void ConnectInto(
+        LabyrinthDataFlowGraph graph,
+        HashSet<ILabyrinthMatchNode> registered,
+        ILabyrinthMatchNode argument,
+        ILabyrinthMatchNode parent)
+    {
+        if (ReferenceEquals(argument, parent))
+        {
+            return;
+        }
+
+        if (registered.Contains(argument))
+        {
+            graph.Connect(argument, parent);
+            return;
+        }
+
+        foreach (var part in argument.Arguments)
+        {
+            ConnectInto(graph, registered, part, parent);
+        }
+    }
+
 
     // In-process compile caches (Minotaur issue #283): scanning many files
     // with one rule pack must not recompile the pack per file. The pattern
