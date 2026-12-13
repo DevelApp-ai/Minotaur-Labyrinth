@@ -42,8 +42,18 @@ jobs:
               inmsg && /^  Stack Trace:/ { gsub(/:/, "%3A", msg); gsub(/\|/, "%7C", msg); printf "::error title=%s::%s\n", name, substr(msg, 1, 500); name = ""; inmsg = 0; next }
               inmsg { msg = msg " " $0 }
             ' test-output.log | head -40
-            grep -E '^  Failed ' test-output.log | head -40 | sed 's/^  Failed /::error title=failed-test::Failed /'
+            grep -E '^  Failed ' test-output.log | head -40 | sed 's/^  Failed /::error title=failed-test::Failed /' || true
           fi
 
       - name: Format check
-        run: dotnet format Minotaur-Labyrinth.sln --verify-no-changes
+        run: |
+          set -o pipefail
+          dotnet format Minotaur-Labyrinth.sln --verify-no-changes 2>&1 | tee format-output.log
+
+      - name: Annotate format violations (readable without log access)
+        if: failure()
+        run: |
+          if [ -f format-output.log ]; then
+            echo "::error::dotnet format --verify-no-changes failed; violations (up to 40) follow"
+            grep -oE '[^[:space:]]+\.(cs|csproj|json|xml|props|targets)\([0-9]+,[0-9]+\)' format-output.log | head -40 | sed -E 's|^(.*)\(([0-9]+),([0-9]+)\)$|::error file=\1,line=\2,col=\3,title=format-violation::dotnet format violation|' || true
+          fi
