@@ -16,6 +16,39 @@ per-language pattern operators (`$METAVAR`, `...`) are shipped as optional
 [#184](https://github.com/DevelApp-ai/Minotaur-Grammars/issues/184)). See
 [Why rules live here and not in Minotaur-Grammars](rules/README.md).
 
+## SAST-only boundary (Minotaur#317)
+
+Labyrinth is the **SAST rule engine only**. It is never used for general
+parsing or AST extraction — parsing goes through the Minotaur parse surface
+over source grammars (the `minotaur.parse` MCP tool, Minotaur#315).
+
+The boundary, verified by audit 2026-12-16:
+
+- `LabyrinthPatternParser` parses SAST rule *pattern snippets* (e.g.
+  `ExecuteAction(..., $DATA, ...)`) into mini-ASTs using the StepParser
+  engine. Pattern snippets are intentionally partial — they only need to be
+  tokenizable against the target grammar, not syntactically valid programs.
+  The mini-ASTs are compiled into expression-tree matchers by
+  `LabyrinthExpressionCompiler`. This is SAST pattern compilation, not
+  source-code parsing.
+- `ScanHost.BuildGraph` tokenizes source files through the StepParser engine
+  and materializes `ILabyrinthMatchNode`s from the token stream via its own
+  heuristic `ParseExpr` (not the StepParser production-rule parse tree).
+  These nodes exist solely to be matched against compiled SAST rule patterns
+  and to build the document-order data-flow graph for taint analysis.
+- `Minotaur.Cli` exposes only SAST commands: `labyrinth scan`,
+  `labyrinth verify-corpus`, `labyrinth pack`, `labyrinth grammars`.
+- The compiled SAST form (packed rule packs / compiled expression-tree
+  matchers) runs inside the consuming process (Golem) for speed. Source
+  `.grammar` text and rule-pack YAML stay the source of truth; packs are
+  build artifacts. The compiled form moves to Minotaur only if Lars decides
+  to open-source it.
+
+No code path in Minotaur, Minotaur-Labyrinth, or Golem uses Labyrinth types
+for general-purpose parsing or AST extraction. Labyrinth *consumes* the
+StepParser engine internally for tokenization but never *exposes* it as a
+parsing surface.
+
 ## Layout
 
 ```
